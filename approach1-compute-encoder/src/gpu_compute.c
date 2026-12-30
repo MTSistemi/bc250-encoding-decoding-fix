@@ -239,6 +239,34 @@ bool gpu_compute_slot_released(gpu_context_t *ctx, int slot) {
                            s * 1000000000ull) == VK_SUCCESS;
 }
 
+static void swap_reference(gpu_context_t *ctx, gpu_reference_t *ref) {
+    const gpu_reference_t in_use = { ctx->recon_image, ctx->recon_memory, ctx->has_recon_frame };
+    ctx->recon_image = ref->image;
+    ctx->recon_memory = ref->memory;
+    ctx->has_recon_frame = ref->has_frame;
+    *ref = in_use;
+}
+
+void gpu_compute_enter(gpu_context_t *ctx, gpu_reference_t *ref) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->gpu_lock);
+    if (!ref) return;
+    if (ctx->active_depth++ == 0) swap_reference(ctx, ref);
+}
+
+void gpu_compute_leave(gpu_context_t *ctx, gpu_reference_t *ref) {
+    if (!ctx) return;
+    if (ref && --ctx->active_depth == 0) swap_reference(ctx, ref);
+    pthread_mutex_unlock(&ctx->gpu_lock);
+}
+
+void gpu_compute_free_reference(gpu_context_t *ctx, gpu_reference_t *ref) {
+    if (!ctx || !ref || !ref->image.y_plane) return;
+    if (gpu_compute_slot_released(ctx, 0) && gpu_compute_slot_released(ctx, 1))
+        gpu_compute_destroy_image(ctx, ref->image, ref->memory);
+    memset(ref, 0, sizeof *ref);
+}
+
 /* The buffers and the reference picture are shared by the two slots. When they
  * change size the picture being recorded has the slot `current_buf`, whose
  * fence begin_picture() has waited for; the picture before may still be on the
@@ -1019,6 +1047,11 @@ static VkPipeline create_compute_pipeline(VkDevice device, VkShaderModule shader
 
 int bc250_gpu_init(bc250_gpu_context_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
+    pthread_mutexattr_t nested;
+    pthread_mutexattr_init(&nested);
+    pthread_mutexattr_settype(&nested, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&ctx->gpu_lock, &nested);
+    pthread_mutexattr_destroy(&nested);
 
     VkApplicationInfo app_info = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -1821,6 +1854,7 @@ int bc250_gpu_init(bc250_gpu_context_t *ctx) {
 void bc250_gpu_destroy(bc250_gpu_context_t *ctx) {
     worker_pool_destroy(ctx->copy_pool);
     ctx->copy_pool = NULL;
+    pthread_mutex_destroy(&ctx->gpu_lock);
     if (!ctx->device) return;
 
     vkDeviceWaitIdle(ctx->device);

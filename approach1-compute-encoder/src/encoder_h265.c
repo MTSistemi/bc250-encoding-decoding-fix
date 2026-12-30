@@ -393,6 +393,8 @@ static size_t write_pps(uint8_t *buf, size_t buf_size, int init_qp, int wpp) {
 
 struct hevc_encoder {
     bc250_gpu_context_t *gpu;
+    gpu_reference_t gpu_ref;    /* in the GPU context only while encoding */
+    int last_gpu_slot;
     uint32_t width, height;               /* real: the picture being coded */
     uint32_t ctx_width, ctx_height;       /* what the context was opened for */
     uint32_t coded_width, coded_height;   /* rounded up to a 16px CTU multiple */
@@ -570,6 +572,7 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
     if (!enc) return NULL;
 
     enc->gpu = gpu_ctx;
+    enc->last_gpu_slot = -1;
     enc->ctx_width = width;
     enc->ctx_height = height;
     enc->bit_depth = bit_depth;
@@ -1041,6 +1044,7 @@ int hevc_encoder_get_governor_tier(const hevc_encoder_t *encoder)
 void hevc_encoder_destroy(hevc_encoder_t *encoder)
 {
     if (!encoder) return;
+    gpu_compute_free_reference(encoder->gpu, &encoder->gpu_ref);
     free(encoder->src_y); free(encoder->src_cb); free(encoder->src_cr);
     free(encoder->recon_y); free(encoder->recon_cb); free(encoder->recon_cr);
     free(encoder->prev_recon_y); free(encoder->prev_recon_cb); free(encoder->prev_recon_cr);
@@ -1931,7 +1935,7 @@ static int encode_core(hevc_encoder_t *encoder, uint8_t *output_buf, size_t outp
         telem.last_gpu_latency_ms = encoder->gpu->last_gpu_duration_ms;
         telem.is_async_compute = encoder->gpu->is_async_compute ? 1 : 0;
         telem.compute_queue_family = encoder->gpu->compute_queue_family;
-        telem.double_buffered_slot = (uint32_t)gpu_compute_submitted_slot(encoder->gpu);
+        telem.double_buffered_slot = encoder->last_gpu_slot > 0 ? 1u : 0u;
     }
     bc250_telemetry_update(&telem);
 
@@ -1969,6 +1973,11 @@ static int fit_to_surface(hevc_encoder_t *encoder, uint32_t surface_w, uint32_t 
     return 0;
 }
 
+int hevc_encoder_last_gpu_slot(const hevc_encoder_t *encoder)
+{
+    return encoder ? encoder->last_gpu_slot : -1;
+}
+
 int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
                               bc250_gpu_context_t *gpu_ctx,
                               gpu_image_t input_surface,
@@ -1980,6 +1989,7 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
     bool is_idr = (encoder->frame_count % encoder->gop_size == 0) || encoder->force_idr || !encoder->has_ref;
     const bool ten_bit = encoder->bit_depth > 8;
     encoder->num_gpu_mvs = 0;
+    encoder->last_gpu_slot = -1;
 
     if (encoder->x265 && gpu_ctx && input_surface.y_plane != VK_NULL_HANDLE) {
         if ((input_surface.format == GPU_IMAGE_P010) != ten_bit) return -1;
@@ -2084,7 +2094,8 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
         if (fit_to_surface(encoder, input_surface.width, input_surface.height) != 0) return -1;
 
         /* Dedicated HEVC GPU Compute Pipeline */
-        if (!ten_bit) {
+        if (!ten_bit && (encoder->enable_gpu_pipeline || encoder->enable_gpu_me)) {
+            gpu_compute_enter(gpu_ctx, &encoder->gpu_ref);
             if (encoder->enable_gpu_pipeline) {
                 /* ⚠️ When begin_picture() says no, the GPU is late and still
                  * running the commands recorded in this slot: nothing may be
@@ -2095,6 +2106,7 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
                     sent = gpu_compute_end_picture(gpu_ctx) == 0 && d == 0;
                 }
                 int slot = gpu_compute_submitted_slot(gpu_ctx);
+                if (sent) encoder->last_gpu_slot = slot;
                 if (sent && gpu_compute_sync_slot(gpu_ctx, slot) == 0) {
                     if (!is_idr && encoder->has_ref) {
                         void *mv_data = NULL;
@@ -2117,6 +2129,7 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
                     sent = gpu_compute_end_picture(gpu_ctx) == 0 && d == 0;
                 }
                 int slot = gpu_compute_submitted_slot(gpu_ctx);
+                if (sent) encoder->last_gpu_slot = slot;
                 if (sent && gpu_compute_sync_slot(gpu_ctx, slot) == 0) {
                     if (!is_idr && encoder->has_ref) {
                         void *mv_data = NULL;
@@ -2133,6 +2146,7 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
                     encoder->num_gpu_mvs = 0;
                 }
             }
+            gpu_compute_leave(gpu_ctx, &encoder->gpu_ref);
         }
 
         /* The pitches are in bytes, and a P010 row is two bytes a sample. */

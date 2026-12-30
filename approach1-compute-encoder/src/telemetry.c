@@ -12,6 +12,7 @@
 
 #include "telemetry.h"
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
@@ -224,8 +225,19 @@ int bc250_telemetry_init(void) {
     return 0;
 }
 
+static void update(const bc250_telemetry_data_t *snapshot);
+
+/* The sequence number keeps readers off a half-written record; it does nothing
+ * for two encoders of the same program that write together. */
 void bc250_telemetry_update(const bc250_telemetry_data_t *snapshot) {
+    static pthread_mutex_t writers = PTHREAD_MUTEX_INITIALIZER;
     if (!snapshot) return;
+    pthread_mutex_lock(&writers);
+    update(snapshot);
+    pthread_mutex_unlock(&writers);
+}
+
+static void update(const bc250_telemetry_data_t *snapshot) {
 
     if (!g_initialized || !g_shm_ptr) {
         if (bc250_telemetry_init() != 0) return;

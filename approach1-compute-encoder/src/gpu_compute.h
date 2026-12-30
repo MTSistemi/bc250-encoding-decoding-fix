@@ -9,6 +9,7 @@
 #define GPU_COMPUTE_H
 
 #include <stdatomic.h>
+#include <pthread.h>
 #include <vulkan/vulkan.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -265,6 +266,10 @@ typedef struct bc250_gpu_context {
     gpu_image_t recon_image;
     gpu_memory_t recon_memory;
     bool has_recon_frame;
+    /* One GPU context serves every encoder of the display, and they run
+     * without the driver lock: see gpu_compute_enter(). */
+    pthread_mutex_t gpu_lock;
+    int active_depth;
 
     /* Double-buffering for pipeline overlap */
     VkCommandBuffer cmd_bufs[2];
@@ -673,6 +678,23 @@ int gpu_compute_settle_slot(gpu_context_t *ctx, int slot, uint64_t budget_ns);
  * software): then the memory must NOT be freed, a GPU that is only late would
  * read or write pages that are no longer there. */
 bool gpu_compute_slot_released(gpu_context_t *ctx, int slot);
+
+/* What an encoder leaves on the GPU for its next picture. It belongs to the
+ * encoder: with one for all of them, two encodes in the same program predicted
+ * each from the pictures of the other. */
+typedef struct gpu_reference {
+    gpu_image_t image;
+    gpu_memory_t memory;
+    bool has_frame;
+} gpu_reference_t;
+
+/* Around everything that records, submits or reads back GPU work: one thread
+ * at a time, and with `ref` in the place of ctx->recon_image. `ref` may be
+ * NULL for work that has no reference. Calls may be nested, with the same
+ * reference. ⚠️ Never take the driver lock in between: it is taken first. */
+void gpu_compute_enter(gpu_context_t *ctx, gpu_reference_t *ref);
+void gpu_compute_leave(gpu_context_t *ctx, gpu_reference_t *ref);
+void gpu_compute_free_reference(gpu_context_t *ctx, gpu_reference_t *ref);
 int gpu_compute_get_quant_staging_data_slot(gpu_context_t *ctx, int slot, void **data, size_t *size);
 int gpu_compute_get_dc_staging_data_slot(gpu_context_t *ctx, int slot, void **data, size_t *size);
 int gpu_compute_get_pred_mode_staging_data_slot(gpu_context_t *ctx, int slot, void **data, size_t *size);

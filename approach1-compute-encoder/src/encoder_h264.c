@@ -160,6 +160,7 @@ struct h264_encoder {
 
     /* GPU context reference */
     bc250_gpu_context_t *gpu;
+    gpu_reference_t gpu_ref;    /* in the GPU context only while encoding */
 
     /* Output buffer */
     uint8_t *output_buf;
@@ -2345,11 +2346,11 @@ int h264_encoder_get_governor_tier(const h264_encoder_t *encoder) {
 /* Choose frame type and QP and put this frame's GPU work in flight without
  * waiting for it. When GPU contention is high, dynamically offload Motion
  * Estimation to the CPU Zen 2 SIMD engine. */
-int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
-                                  bc250_gpu_context_t *gpu_ctx,
-                                  gpu_image_t input_surface,
-                                  gpu_memory_t input_memory,
-                                  h264_pending_frame_t *pending)
+static int submit_picture(h264_encoder_t *encoder,
+                          bc250_gpu_context_t *gpu_ctx,
+                          gpu_image_t input_surface,
+                          gpu_memory_t input_memory,
+                          h264_pending_frame_t *pending)
 {
     if (!encoder || !pending) return -1;
 
@@ -2525,6 +2526,19 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
     return 0;
 }
 
+int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
+                                  bc250_gpu_context_t *gpu_ctx,
+                                  gpu_image_t input_surface,
+                                  gpu_memory_t input_memory,
+                                  h264_pending_frame_t *pending)
+{
+    if (!encoder || !pending) return -1;
+    gpu_compute_enter(gpu_ctx, &encoder->gpu_ref);
+    const int r = submit_picture(encoder, gpu_ctx, input_surface, input_memory, pending);
+    gpu_compute_leave(gpu_ctx, &encoder->gpu_ref);
+    return r;
+}
+
 int h264_encoder_submit_frame(h264_encoder_t *encoder,
                               bc250_gpu_context_t *gpu_ctx,
                               gpu_image_t input_surface,
@@ -2679,11 +2693,16 @@ int h264_encoder_encode_frame_ext(h264_encoder_t *encoder,
                                  output_buf, output_size);
 #endif
 
+    /* From the submission to the last read of the staging buffers: another
+     * encoder of the same display would take the slot and write over them. */
     h264_pending_frame_t pending;
-    if (h264_encoder_submit_frame_ext(encoder, gpu_ctx, input_surface, input_memory, &pending) != 0)
-        return -1;
-    return h264_encoder_finish_frame(encoder, gpu_ctx,
-                                     output_buf, output_size, &pending);
+    int written = -1;
+    gpu_compute_enter(gpu_ctx, &encoder->gpu_ref);
+    if (h264_encoder_submit_frame_ext(encoder, gpu_ctx, input_surface, input_memory, &pending) == 0)
+        written = h264_encoder_finish_frame(encoder, gpu_ctx,
+                                            output_buf, output_size, &pending);
+    gpu_compute_leave(gpu_ctx, &encoder->gpu_ref);
+    return written;
 }
 
 int h264_encoder_encode_frame(h264_encoder_t *encoder,
@@ -2696,10 +2715,25 @@ int h264_encoder_encode_frame(h264_encoder_t *encoder,
                                          output_buf, output_size);
 }
 
+static int finish_picture(h264_encoder_t *encoder, bc250_gpu_context_t *gpu_ctx,
+                          uint8_t *output_buf, size_t output_size,
+                          const h264_pending_frame_t *pending);
+
 int h264_encoder_finish_frame(h264_encoder_t *encoder,
                               bc250_gpu_context_t *gpu_ctx,
                               uint8_t *output_buf, size_t output_size,
                               const h264_pending_frame_t *pending)
+{
+    if (!encoder) return -1;
+    gpu_compute_enter(gpu_ctx, &encoder->gpu_ref);
+    const int written = finish_picture(encoder, gpu_ctx, output_buf, output_size, pending);
+    gpu_compute_leave(gpu_ctx, &encoder->gpu_ref);
+    return written;
+}
+
+static int finish_picture(h264_encoder_t *encoder, bc250_gpu_context_t *gpu_ctx,
+                          uint8_t *output_buf, size_t output_size,
+                          const h264_pending_frame_t *pending)
 {
     if (!encoder || !output_buf || !pending || !pending->valid) return -1;
 
@@ -4230,6 +4264,7 @@ void h264_encoder_destroy(h264_encoder_t *encoder)
     }
 #endif
     if (!encoder) return;
+    gpu_compute_free_reference(encoder->gpu, &encoder->gpu_ref);
     free(encoder->output_buf);
     free(encoder->prev_y_frame);
     free(encoder->nz_luma);

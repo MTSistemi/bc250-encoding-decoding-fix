@@ -1726,12 +1726,14 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             return VA_STATUS_ERROR_INVALID_PARAMETER;
         }
 
+        gpu_compute_enter(&data->gpu, NULL);
         const int rc = gpu_compute_video_proc(&data->gpu, &from->image, sr,
                                               &surf->image, dr);
         if (rc == 0) {
             surf->gpu_work_pending = 1;
             surf->gpu_slot = gpu_compute_submitted_slot(&data->gpu);
         }
+        gpu_compute_leave(&data->gpu, NULL);
         c->vpp_state.has_source = 0;
         DRIVER_UNLOCK(data);
         return rc == 0 ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED;
@@ -1801,9 +1803,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
          * for that write before the encode dispatch below reads the surface.
          * For surfaces not exported via dma-buf (e.g. standard FFmpeg hwupload),
          * skip this to avoid unnecessary syscall and error overhead. */
-        if (surf->is_exported) {
-            gpu_compute_wait_for_image_ready(&data->gpu, surf->memory);
-        }
+        const bool exported = surf->is_exported;
 
         bool deferred = false;
         int written = -1;
@@ -1820,8 +1820,11 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             /* Pipelined: submit THIS frame's GPU work first, then finish the
              * PREVIOUS frame on the CPU. */
             h264_pending_frame_t just_submitted;
+            gpu_compute_enter(&data->gpu, NULL);
+            if (exported) gpu_compute_wait_for_image_ready(&data->gpu, surf->memory);
             bool submitted = (h264_encoder_submit_frame_ext(c->h264_enc, &data->gpu,
                                                             surf->image, surf->memory, &just_submitted) == 0);
+            gpu_compute_leave(&data->gpu, NULL);
             if (submitted && just_submitted.gpu_submitted)
                 submitted_slot = just_submitted.gpu_slot;
 
@@ -1843,7 +1846,17 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             DRIVER_UNLOCK(data);
 
             h264_encoder_pace_frame(c->h264_enc);
+            /* ⚠️ The wait hands a semaphore to the next submission, which has
+             * to be this one: both under the same lock. */
+            gpu_compute_enter(&data->gpu, NULL);
+            if (exported) {
+                if (h264_encoder_uses_x264(c->h264_enc))
+                    gpu_compute_wait_for_image_ready_host(&data->gpu, surf->memory);
+                else
+                    gpu_compute_wait_for_image_ready(&data->gpu, surf->memory);
+            }
             written = h264_encoder_encode_frame_ext(c->h264_enc, &data->gpu, surf->image, surf->memory, dest, max_payload);
+            gpu_compute_leave(&data->gpu, NULL);
 
             DRIVER_LOCK(data);
             submitted_slot = h264_encoder_last_gpu_slot(c->h264_enc);
@@ -1851,16 +1864,18 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
         } else if (c->hevc_enc) {
             /* Synchronous HEVC encode: drop DRIVER_LOCK with surface pinned */
             VASurfaceID target_surf_id = c->current_render_target;
-            uint32_t subs_before = data->gpu.frames_submitted;
             surf->ref_count++;
             DRIVER_UNLOCK(data);
 
             hevc_encoder_pace_frame(c->hevc_enc);
+            /* This encoder reads the surface with the CPU, and the semaphore
+             * of the other wait orders nothing for a CPU: a picture still
+             * being drawn was read half done. The time is bounded. */
+            if (exported) gpu_compute_wait_for_image_ready_host(&data->gpu, surf->memory);
             written = hevc_encoder_encode_frame(c->hevc_enc, &data->gpu, surf->image, surf->memory, dest, max_payload);
 
             DRIVER_LOCK(data);
-            if (data->gpu.frames_submitted != subs_before)
-                submitted_slot = gpu_compute_submitted_slot(&data->gpu);
+            submitted_slot = hevc_encoder_last_gpu_slot(c->hevc_enc);
             bc250_surface_unref(data, target_surf_id);
         }
 
@@ -1870,6 +1885,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             encode_status = publish_coded_frame(&data->buffers[c->coded_buf_id], written, max_bits);
         }
     } else {
+        gpu_compute_enter(&data->gpu, NULL);
         if (surf->is_exported) {
             gpu_compute_wait_for_image_ready(&data->gpu, surf->memory);
         }
@@ -1878,6 +1894,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             if (gpu_compute_end_picture(&data->gpu) == 0)
                 submitted_slot = gpu_compute_submitted_slot(&data->gpu);
         }
+        gpu_compute_leave(&data->gpu, NULL);
     }
 
     /* gpu_compute_dispatch_encode() transitions the render target's image

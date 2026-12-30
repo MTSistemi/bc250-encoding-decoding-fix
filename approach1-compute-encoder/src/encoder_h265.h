@@ -65,6 +65,8 @@ void hevc_encoder_set_video_signal_from_sps(hevc_encoder_t *encoder,
  * intra DST-VII transform and per-block reconstruction chaining aren't
  * something the existing GPU shaders compute (see hevc_intra.h).
  */
+/* The slot of the last picture sent to the GPU, or -1. */
+int hevc_encoder_last_gpu_slot(const hevc_encoder_t *encoder);
 int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
                               bc250_gpu_context_t *gpu_ctx,
                               gpu_image_t input_surface,
