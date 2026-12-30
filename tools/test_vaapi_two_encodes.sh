@@ -14,6 +14,7 @@ export LC_ALL=C
 D="${1:-/usr/lib/x86_64-linux-gnu/dri}"
 DEV="${DEV:-/dev/dri/renderD128}"
 N="${N:-30}"
+ASYNC="${ASYNC:-2}"    # pictures ffmpeg leaves in the queue; 8 with BC250_PIPELINE=1
 export LIBVA_DRIVER_NAME=bc250 LIBVA_DRIVERS_PATH="$D"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 passed=0 failed=0
@@ -36,15 +37,15 @@ worst() {
 declare -A alone
 for s in a b c; do for e in h264 hevc; do
     ffmpeg -v error -y -vaapi_device "$DEV" -i "$T/$s.mkv" -vf format=nv12,hwupload \
-           -c:v ${e}_vaapi -qp 26 -bf 0 "$T/out.mkv" 2>/dev/null || { echo "no $e encoder"; exit 2; }
+           -c:v ${e}_vaapi -async_depth "$ASYNC" -qp 26 -bf 0 "$T/out.mkv" 2>/dev/null || { echo "no $e encoder"; exit 2; }
     alone[$e$s]=$(worst "$T/out.mkv" "$T/$s.mkv")
 done; done
 
 pair() {
     rm -f "$T"/[12].mkv
     timeout -k 5 120 ffmpeg -v error -y -vaapi_device "$DEV" -i "$T/$2.mkv" -i "$T/$4.mkv" \
-        -map 0:v -vf format=nv12,hwupload -c:v $1_vaapi -qp 26 -bf 0 "$T/1.mkv" \
-        -map 1:v -vf format=nv12,hwupload -c:v $3_vaapi -qp 26 -bf 0 "$T/2.mkv" 2>/dev/null
+        -map 0:v -vf format=nv12,hwupload -c:v $1_vaapi -async_depth "$ASYNC" -qp 26 -bf 0 "$T/1.mkv" \
+        -map 1:v -vf format=nv12,hwupload -c:v $3_vaapi -async_depth "$ASYNC" -qp 26 -bf 0 "$T/2.mkv" 2>/dev/null
     local rc=$? p1 p2
     p1=$(worst "$T/1.mkv" "$T/$2.mkv"); p2=$(worst "$T/2.mkv" "$T/$4.mkv")
     # A decibel for the motion search, which depends on how busy the GPU is.

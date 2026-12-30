@@ -1820,6 +1820,13 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             /* Pipelined: submit THIS frame's GPU work first, then finish the
              * PREVIOUS frame on the CPU. */
             h264_pending_frame_t just_submitted;
+            /* The slots belong to all the encoders of the display: a picture of
+             * another one left pending would be written over by this one. */
+            for (int i = 0; i < MAX_CONTEXTS; i++) {
+                bc250_context *other = &data->contexts[i];
+                if (other != c && other->allocated && other->has_pending_frame)
+                    bc250_finish_pending_frame(data, other);
+            }
             gpu_compute_enter(&data->gpu, NULL);
             if (exported) gpu_compute_wait_for_image_ready(&data->gpu, surf->memory);
             bool submitted = (h264_encoder_submit_frame_ext(c->h264_enc, &data->gpu,
