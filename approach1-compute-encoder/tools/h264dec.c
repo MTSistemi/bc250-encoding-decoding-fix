@@ -262,6 +262,7 @@ static int read_sps(const uint8_t *rbsp, size_t n)
         br_read_se(&br);
         br_read_se(&br);
         const int c = (int)br_read_ue(&br);
+        if (c < 0 || c > 255) return -1;        /* 7.4.2.1.1 */
         for (int i = 0; i < c; i++) br_read_se(&br);
     }
     s.max_num_ref_frames = (int)br_read_ue(&br);
