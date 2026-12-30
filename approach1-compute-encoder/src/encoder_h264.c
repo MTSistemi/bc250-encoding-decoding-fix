@@ -2354,6 +2354,17 @@ int h264_encoder_submit_frame_ext(h264_encoder_t *encoder,
     if (!encoder || !pending) return -1;
 
     memset(pending, 0, sizeof(*pending));
+
+    if (input_surface.y_plane != VK_NULL_HANDLE) {
+        /* An NV12 encoder has nothing to say about a P010 surface, and the
+         * shaders and the copies below go over the whole picture: a surface
+         * that ends before it would be read past its memory by the GPU. The
+         * padding up to the macroblock is not counted, see encode_frame_x264(). */
+        if (input_surface.format == GPU_IMAGE_P010) return -1;
+        if ((input_surface.width && (input_surface.width + 15) / 16 < encoder->width_in_mbs)
+            || (input_surface.height && (input_surface.height + 15) / 16 < encoder->height_in_mbs))
+            return -1;
+    }
     encoder->last_gpu_submitted = false;
     encoder->last_gpu_slot = -1;
 

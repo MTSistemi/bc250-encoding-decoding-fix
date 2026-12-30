@@ -400,6 +400,7 @@ VAStatus bc250_QuerySurfaceAttributes(VADriverContextP ctx, VAConfigID config, V
 VAStatus bc250_CreateSurfaces(VADriverContextP ctx, int width, int height, int format, int num_surfaces, VASurfaceID *surfaces) {
     bc250_driver_data *data = get_driver_data(ctx);
     if (!data || !surfaces) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (width <= 0 || height <= 0) return VA_STATUS_ERROR_INVALID_PARAMETER;
     if (width > data->max_width || height > data->max_height) return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
 
     DRIVER_LOCK(data);
@@ -585,12 +586,22 @@ static void bc250_surface_unref(bc250_driver_data *data, VASurfaceID id) {
         surf->ref_count--;
     }
     if (surf->ref_count <= 0) {
-        if (surf->mapped_ptr && surf->memory.memory) {
+        /* An application that closes in a hurry destroys the surface of a
+         * picture it never waited for. Freed under the GPU it is a fault in
+         * the middle of a shader; better to lose the memory of one surface.
+         * Both slots: when the GPU is late the same surface can be in each. */
+        const bool released = gpu_compute_slot_released(&data->gpu, 0)
+                              && gpu_compute_slot_released(&data->gpu, 1);
+        if (!released)
+            fprintf(stderr, "[bc250] surface %u is still on the GPU: its memory is not freed\n", id);
+        if (released && surf->mapped_ptr && surf->memory.memory) {
             vkUnmapMemory(data->gpu.device, surf->memory.memory);
             surf->mapped_ptr = NULL;
             surf->memory.mapped_ptr = NULL;
         }
-        gpu_compute_destroy_image(&data->gpu, surf->image, surf->memory);
+        if (released) gpu_compute_destroy_image(&data->gpu, surf->image, surf->memory);
+        surf->gpu_work_pending = 0;
+        surf->gpu_slot = -1;
         surf->allocated = 0;
         surf->pending_destroy = 0;
         surf->is_exported = 0;
@@ -656,6 +667,8 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
     if (!data || !VALID_ID(config_id, MAX_CONFIGS) || !data->configs[config_id].allocated || !context) {
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
+    if (picture_width <= 0 || picture_height <= 0)
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
     /* Surfaces are allowed up to the decoder's limit, since a surface does
      * not know what it will be used for; the context does, and the encoder
      * and post-processing stay at their own. */
@@ -683,7 +696,12 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
             c->coded_buf_id = VA_INVALID_ID;
 
             if (num_render_targets > 0 && render_targets) {
-                c->render_targets = malloc(num_render_targets * sizeof(VASurfaceID));
+                c->render_targets = malloc((size_t)num_render_targets * sizeof(VASurfaceID));
+                if (!c->render_targets) {
+                    memset(c, 0, sizeof(*c));
+                    DRIVER_UNLOCK(data);
+                    return VA_STATUS_ERROR_ALLOCATION_FAILED;
+                }
                 memcpy(c->render_targets, render_targets, num_render_targets * sizeof(VASurfaceID));
             }
 
@@ -815,6 +833,15 @@ VAStatus bc250_CreateContext(VADriverContextP ctx, VAConfigID config_id, int pic
                 }
             }
 
+            /* A context with nothing behind it would take every picture and
+             * give nothing back, without ever saying so. */
+            if (!c->h264_enc && !c->hevc_enc && !c->h264_dec && !c->h265_dec && !c->vpp) {
+                free(c->render_targets);
+                memset(c, 0, sizeof(*c));
+                DRIVER_UNLOCK(data);
+                return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            }
+
             *context = i;
             DRIVER_UNLOCK(data);
             return VA_STATUS_SUCCESS;
@@ -894,6 +921,9 @@ VAStatus bc250_CreateBuffer(VADriverContextP ctx, VAContextID context, VABufferT
                 return VA_STATUS_ERROR_ALLOCATION_FAILED;
             }
             const size_t caller_bytes = (size_t)size * num_elements;
+            /* Everything that reads a buffer asks how large ONE element is.
+             * With none announced there is still one behind it, of zeroes. */
+            const size_t least_bytes = caller_bytes ? caller_bytes : size;
 
             b->type = type;
             b->size = size;
@@ -936,6 +966,7 @@ VAStatus bc250_CreateBuffer(VADriverContextP ctx, VAContextID context, VABufferT
                 return VA_STATUS_ERROR_ALLOCATION_FAILED;
             }
             size_t total_alloc = (size_t)b->size * b->num_elements;
+            if (total_alloc < least_bytes) total_alloc = least_bytes;
             b->alloc_bytes = total_alloc;
             if (type == VAEncCodedBufferType) {
                 if (total_alloc > SIZE_MAX - sizeof(VACodedBufferSegment)) {
@@ -1168,6 +1199,24 @@ VAStatus bc250_BeginPicture(VADriverContextP ctx, VAContextID context, VASurface
     return VA_STATUS_SUCCESS;
 }
 
+/* A parameter of a VAEncMiscParameterBuffer, copied out: what the application
+ * did not send is zero, which is "not said" in all of them. The structures have
+ * grown from one libva to the next, so a short one is not a mistake in itself. */
+static void misc_parameter(const bc250_buffer *b, void *out, size_t n) {
+    const size_t head = offsetof(VAEncMiscParameterBuffer, data);
+    const size_t sent = b->size > head ? b->size - head : 0;
+    memset(out, 0, n);
+    memcpy(out, (const uint8_t *)b->data + head, sent < n ? sent : n);
+}
+
+/* The buffer the encoder writes to. Any other type is refused: they have no
+ * room for the segment header that goes before the picture. */
+static bc250_buffer *coded_buffer(bc250_driver_data *data, VABufferID id) {
+    if (!VALID_ID(id, MAX_BUFFERS)) return NULL;
+    bc250_buffer *b = &data->buffers[id];
+    return b->allocated && b->type == VAEncCodedBufferType ? b : NULL;
+}
+
 VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABufferID *buffers, int num_buffers) {
     bc250_driver_data *data = get_driver_data(ctx);
     if (!data) return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -1197,8 +1246,9 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
         }
         VAEncMiscParameterBuffer *pmisc = (VAEncMiscParameterBuffer *)pb->data;
         if (pmisc->type != VAEncMiscParameterTypeRateControl) continue;
-        VAEncMiscParameterRateControl *prc = (VAEncMiscParameterRateControl *)pmisc->data;
-        unsigned int pct = prc->target_percentage;
+        VAEncMiscParameterRateControl prc;
+        misc_parameter(pb, &prc, sizeof prc);
+        unsigned int pct = prc.target_percentage;
         if (pct == 0 || pct > 100) pct = 100;
         if (c->h264_enc) c->h264_state.rc_target_percentage = pct;
         if (c->hevc_enc) c->hevc_state.rc_target_percentage = pct;
@@ -1402,7 +1452,8 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                         fprintf(stderr, "[bc250-rc] MiscParam: type=%d\n", (int)misc->type);
                     }
                     if (misc->type == VAEncMiscParameterTypeRateControl && (c->h264_enc || c->hevc_enc)) {
-                        VAEncMiscParameterRateControl *rc = (VAEncMiscParameterRateControl*)misc->data;
+                        VAEncMiscParameterRateControl sent, *rc = &sent;
+                        misc_parameter(b, &sent, sizeof sent);
                         if (getenv("BC250_DEBUG_RC")) {
                             fprintf(stderr, "[bc250-rc] RateControl: bits_per_second=%u target_percentage=%u "
                                             "window_size=%u initial_qp=%u min_qp=%u\n",
@@ -1476,9 +1527,10 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                             }
                         }
                     } else if (misc->type == VAEncMiscParameterTypeFrameRate && (c->h264_enc || c->hevc_enc)) {
-                        VAEncMiscParameterFrameRate *fr = (VAEncMiscParameterFrameRate*)misc->data;
-                        uint32_t num = fr->framerate & 0xFFFF;
-                        uint32_t den = (fr->framerate >> 16) & 0xFFFF;
+                        VAEncMiscParameterFrameRate fr;
+                        misc_parameter(b, &fr, sizeof fr);
+                        uint32_t num = fr.framerate & 0xFFFF;
+                        uint32_t den = (fr.framerate >> 16) & 0xFFFF;
                         if (den == 0) den = 1;
                         if (num > 0) {
                             uint32_t rounded_fps = (num + den / 2u) / den;
@@ -1490,8 +1542,9 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                             }
                         }
                     } else if (misc->type == VAEncMiscParameterTypeQualityLevel && (c->h264_enc || c->hevc_enc)) {
-                        VAEncMiscParameterBufferQualityLevel *ql = (VAEncMiscParameterBufferQualityLevel*)misc->data;
-                        uint32_t level = ql->quality_level;
+                        VAEncMiscParameterBufferQualityLevel ql;
+                        misc_parameter(b, &ql, sizeof ql);
+                        uint32_t level = ql.quality_level;
                         if (level < 1) level = 1;
                         if (level > 7) level = 7;
                         if (c->h264_enc) {
@@ -1500,11 +1553,12 @@ VAStatus bc250_RenderPicture(VADriverContextP ctx, VAContextID context, VABuffer
                             hevc_encoder_set_quality_level(c->hevc_enc, level);
                         }
                     } else if (misc->type == VAEncMiscParameterTypeMaxFrameSize && (c->h264_enc || c->hevc_enc)) {
-                        VAEncMiscParameterBufferMaxFrameSize *mfs = (VAEncMiscParameterBufferMaxFrameSize*)misc->data;
+                        VAEncMiscParameterBufferMaxFrameSize mfs;
+                        misc_parameter(b, &mfs, sizeof mfs);
                         if (c->h264_enc) {
-                            h264_encoder_set_max_frame_size(c->h264_enc, mfs->max_frame_size);
+                            h264_encoder_set_max_frame_size(c->h264_enc, mfs.max_frame_size);
                         } else if (c->hevc_enc) {
-                            hevc_encoder_set_max_frame_size(c->hevc_enc, mfs->max_frame_size);
+                            hevc_encoder_set_max_frame_size(c->hevc_enc, mfs.max_frame_size);
                         }
                     }
                 }
@@ -1614,9 +1668,8 @@ static void bc250_finish_pending_frame(bc250_driver_data *data, bc250_context *c
     VABufferID buf_id = c->pending_coded_buf_id;
     c->has_pending_frame = false;
 
-    if (!VALID_ID(buf_id, MAX_BUFFERS) || !data->buffers[buf_id].allocated) return;
-
-    bc250_buffer *coded_buf = &data->buffers[buf_id];
+    bc250_buffer *coded_buf = coded_buffer(data, buf_id);
+    if (!coded_buf) return;
     uint8_t *dest = ((uint8_t *)coded_buf->data) + sizeof(VACodedBufferSegment);
     size_t max_payload = (size_t)coded_buf->size * coded_buf->num_elements;
 
@@ -1729,8 +1782,13 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
 
     int submitted_slot = -1;
     VAStatus encode_status = VA_STATUS_SUCCESS;
-    if ((c->h264_enc || c->hevc_enc) && VALID_ID(c->coded_buf_id, MAX_BUFFERS) && data->buffers[c->coded_buf_id].allocated) {
-        bc250_buffer *coded_buf = &data->buffers[c->coded_buf_id];
+    bc250_buffer *coded_buf = coded_buffer(data, c->coded_buf_id);
+    if ((c->h264_enc || c->hevc_enc) && !coded_buf
+        && VALID_ID(c->coded_buf_id, MAX_BUFFERS) && data->buffers[c->coded_buf_id].allocated) {
+        DRIVER_UNLOCK(data);
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    }
+    if ((c->h264_enc || c->hevc_enc) && coded_buf) {
         uint8_t *dest = ((uint8_t *)coded_buf->data) + sizeof(VACodedBufferSegment);
         size_t max_payload = (size_t)coded_buf->size * coded_buf->num_elements;
 
@@ -1806,7 +1864,7 @@ VAStatus bc250_EndPicture(VADriverContextP ctx, VAContextID context) {
             bc250_surface_unref(data, target_surf_id);
         }
 
-        if (!deferred && VALID_ID(c->coded_buf_id, MAX_BUFFERS) && data->buffers[c->coded_buf_id].allocated) {
+        if (!deferred && coded_buffer(data, c->coded_buf_id)) {
             uint32_t max_bits = c->h264_enc ? h264_encoder_get_max_frame_size(c->h264_enc)
                                             : hevc_encoder_get_max_frame_size(c->hevc_enc);
             encode_status = publish_coded_frame(&data->buffers[c->coded_buf_id], written, max_bits);
@@ -1968,6 +2026,10 @@ VAStatus bc250_QueryImageFormats(VADriverContextP ctx, VAImageFormat *format_lis
 VAStatus bc250_CreateImage(VADriverContextP ctx, VAImageFormat *format, int width, int height, VAImage *image) {
     bc250_driver_data *data = get_driver_data(ctx);
     if (!data || !format || !image) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    /* The sizes below are thirty-two bits, up to four bytes a sample. */
+    if (width <= 0 || height <= 0) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    if (width > BC250_MAX_DECODE_SIDE || height > BC250_MAX_DECODE_SIDE)
+        return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
 
     DRIVER_LOCK(data);
     for (int i = 0; i < MAX_IMAGES; i++) {
@@ -2158,6 +2220,13 @@ VAStatus bc250_DeriveImage(VADriverContextP ctx, VASurfaceID surface, VAImage *i
     return VA_STATUS_SUCCESS;
 }
 
+/* The rows are copied as they are, nothing converts them: an image of another
+ * format has rows of another length. */
+static bool same_format(const bc250_image *img, const bc250_surface *surf) {
+    return img->image.format.fourcc
+           == (surf->image.format == GPU_IMAGE_P010 ? VA_FOURCC_P010 : VA_FOURCC_NV12);
+}
+
 VAStatus bc250_GetImage(VADriverContextP ctx, VASurfaceID surface, int x, int y, unsigned int width, unsigned int height, VAImageID image) {
     (void)x; (void)y; (void)width; (void)height;
     bc250_driver_data *data = get_driver_data(ctx);
@@ -2177,6 +2246,10 @@ VAStatus bc250_GetImage(VADriverContextP ctx, VASurfaceID surface, int x, int y,
     bc250_surface *surf = &data->surfaces[surface];
     bc250_image *img = &data->images[image];
     bc250_buffer *buf = &data->buffers[img->buffer_id];
+    if (!same_format(img, surf)) {
+        DRIVER_UNLOCK(data);
+        return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+    }
 
     if (buf && buf->data && surf->memory.memory) {
         uint8_t *dst_y = (uint8_t *)buf->data + img->image.offsets[0];
@@ -2232,6 +2305,10 @@ VAStatus bc250_PutImage(VADriverContextP ctx, VASurfaceID surface, VAImageID ima
     bc250_surface *surf = &data->surfaces[surface];
     bc250_image *img = &data->images[image];
     bc250_buffer *buf = &data->buffers[img->buffer_id];
+    if (!same_format(img, surf)) {
+        DRIVER_UNLOCK(data);
+        return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+    }
 
     if (buf && buf->data && surf->memory.memory) {
         const uint8_t *src_y = (const uint8_t *)buf->data + img->image.offsets[0];

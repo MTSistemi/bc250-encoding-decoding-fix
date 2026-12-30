@@ -559,6 +559,11 @@ hevc_encoder_t *hevc_encoder_create_depth(bc250_gpu_context_t *gpu_ctx,
                                           uint32_t fps, uint32_t bitrate,
                                           int bit_depth)
 {
+    /* A 4:2:0 picture has even sides, and the conformance window counts in
+     * chroma samples: an odd one cannot even be written in the stream. The
+     * odd column or row is left out, as the H.264 path leaves it out. */
+    width &= ~1u;
+    height &= ~1u;
     if (width == 0 || height == 0) return NULL;
     if (bit_depth != 8 && bit_depth != 10) return NULL;
     hevc_encoder_t *enc = calloc(1, sizeof(hevc_encoder_t));
@@ -1953,6 +1958,8 @@ static int fit_to_surface(hevc_encoder_t *encoder, uint32_t surface_w, uint32_t 
     if (!surface_w || !surface_h) return 0;
     uint32_t w = surface_w < encoder->ctx_width ? surface_w : encoder->ctx_width;
     uint32_t h = surface_h < encoder->ctx_height ? surface_h : encoder->ctx_height;
+    w &= ~1u;
+    h &= ~1u;
     if (w == encoder->width && h == encoder->height) return 0;
     if (round_up16(w) != encoder->coded_width || round_up16(h) != encoder->coded_height)
         return -1;
@@ -2079,11 +2086,16 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
         /* Dedicated HEVC GPU Compute Pipeline */
         if (!ten_bit) {
             if (encoder->enable_gpu_pipeline) {
-                gpu_compute_begin_picture(gpu_ctx, input_surface);
-                gpu_compute_dispatch_hevc_pipeline(gpu_ctx, input_surface, (int)encoder->width, (int)encoder->height, encoder->qp, is_idr ? 1 : 0);
-                gpu_compute_end_picture(gpu_ctx);
+                /* ⚠️ When begin_picture() says no, the GPU is late and still
+                 * running the commands recorded in this slot: nothing may be
+                 * recorded over them. The CPU does the picture on its own. */
+                bool sent = false;
+                if (gpu_compute_begin_picture(gpu_ctx, input_surface) == 0) {
+                    const int d = gpu_compute_dispatch_hevc_pipeline(gpu_ctx, input_surface, (int)encoder->width, (int)encoder->height, encoder->qp, is_idr ? 1 : 0);
+                    sent = gpu_compute_end_picture(gpu_ctx) == 0 && d == 0;
+                }
                 int slot = gpu_compute_submitted_slot(gpu_ctx);
-                if (gpu_compute_sync_slot(gpu_ctx, slot) == 0) {
+                if (sent && gpu_compute_sync_slot(gpu_ctx, slot) == 0) {
                     if (!is_idr && encoder->has_ref) {
                         void *mv_data = NULL;
                         size_t mv_size = 0;
@@ -2099,11 +2111,13 @@ int hevc_encoder_encode_frame(hevc_encoder_t *encoder,
                     encoder->num_gpu_mvs = 0;
                 }
             } else if (encoder->enable_gpu_me) {
-                gpu_compute_begin_picture(gpu_ctx, input_surface);
-                gpu_compute_dispatch_hevc_me(gpu_ctx, input_surface, (int)encoder->width, (int)encoder->height, is_idr ? 1 : 0);
-                gpu_compute_end_picture(gpu_ctx);
+                bool sent = false;
+                if (gpu_compute_begin_picture(gpu_ctx, input_surface) == 0) {
+                    const int d = gpu_compute_dispatch_hevc_me(gpu_ctx, input_surface, (int)encoder->width, (int)encoder->height, is_idr ? 1 : 0);
+                    sent = gpu_compute_end_picture(gpu_ctx) == 0 && d == 0;
+                }
                 int slot = gpu_compute_submitted_slot(gpu_ctx);
-                if (gpu_compute_sync_slot(gpu_ctx, slot) == 0) {
+                if (sent && gpu_compute_sync_slot(gpu_ctx, slot) == 0) {
                     if (!is_idr && encoder->has_ref) {
                         void *mv_data = NULL;
                         size_t mv_size = 0;

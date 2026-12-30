@@ -272,6 +272,10 @@ typedef struct bc250_gpu_context {
     VkSemaphore timeline_sem;
     uint64_t timeline_value;
     int current_buf;
+    /* Submitted, and nobody has seen it finish yet. A slot whose submission
+     * failed has a fence that will never be signalled: this is what tells it
+     * from one that is late. */
+    atomic_bool in_flight[2];
     
     /* Frame state */
     uint32_t frame_width;
@@ -664,6 +668,11 @@ int gpu_compute_sync_slot(gpu_context_t *ctx, int slot);
  * vaSyncSurface() releasing an input surface back to the client), where
  * "late" must mean "wait a bit longer", not "fail". */
 int gpu_compute_settle_slot(gpu_context_t *ctx, int slot, uint64_t budget_ns);
+/* Before memory a slot's commands may use is given back: true when the GPU has
+ * finished with it, or was never given it. False after two seconds (fifteen in
+ * software): then the memory must NOT be freed, a GPU that is only late would
+ * read or write pages that are no longer there. */
+bool gpu_compute_slot_released(gpu_context_t *ctx, int slot);
 int gpu_compute_get_quant_staging_data_slot(gpu_context_t *ctx, int slot, void **data, size_t *size);
 int gpu_compute_get_dc_staging_data_slot(gpu_context_t *ctx, int slot, void **data, size_t *size);
 int gpu_compute_get_pred_mode_staging_data_slot(gpu_context_t *ctx, int slot, void **data, size_t *size);

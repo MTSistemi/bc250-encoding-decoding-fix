@@ -232,7 +232,26 @@ static void update_storage_image_descriptor(VkDevice device, VkDescriptorSet set
     vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
 }
 
+bool gpu_compute_slot_released(gpu_context_t *ctx, int slot) {
+    if (!ctx || slot < 0 || slot > 1 || !atomic_load(&ctx->in_flight[slot])) return true;
+    const uint64_t s = ctx->dev_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 15 : 2;
+    return vkWaitForFences(ctx->device, 1, &ctx->fences[slot], VK_TRUE,
+                           s * 1000000000ull) == VK_SUCCESS;
+}
+
+/* The buffers and the reference picture are shared by the two slots. When they
+ * change size the picture being recorded has the slot `current_buf`, whose
+ * fence begin_picture() has waited for; the picture before may still be on the
+ * GPU, if nobody asked for its result or if the wait for it ran out. */
+static bool previous_picture_done(gpu_context_t *ctx) {
+    if (gpu_compute_slot_released(ctx, (ctx->current_buf + 1) % 2)) return true;
+    fprintf(stderr, "[bc250-gpu] the previous picture is still on the GPU: "
+                    "not changing the size of its buffers\n");
+    return false;
+}
+
 static int allocate_encoding_buffers(gpu_context_t *ctx, uint32_t width, uint32_t height) {
+    if (ctx->staging_buffers[0] && !previous_picture_done(ctx)) return -1;
     if (ctx->deblock_progress_buffer) {
         vkDestroyBuffer(ctx->device, ctx->deblock_progress_buffer, NULL);
         vkFreeMemory(ctx->device, ctx->deblock_progress_memory, NULL);
@@ -1977,6 +1996,10 @@ int gpu_compute_create_image(gpu_context_t *ctx, int width, int height, int form
     image->format = format;
     image->width = width;
     image->height = height;
+    /* An odd side has half a chroma sample more than its half: the memory is
+     * made for the even one, or whoever rounds up reads past the plane. */
+    width = (width + 1) & ~1;
+    height = (height + 1) & ~1;
     /* Matches the real initialLayout used below for both y_plane and uv_plane. */
     image->current_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
 
@@ -3144,7 +3167,9 @@ int gpu_compute_begin_picture(gpu_context_t *ctx, gpu_image_t render_target) {
     struct timespec w0, w1;
     if (ctx->perf_stats_enabled) clock_gettime(CLOCK_MONOTONIC, &w0);
     uint64_t timeout_ns = get_fence_timeout_ns();
-    VkResult wait_result = vkWaitForFences(ctx->device, 1, &ctx->fences[ctx->current_buf], VK_TRUE, timeout_ns);
+    VkResult wait_result = atomic_load(&ctx->in_flight[ctx->current_buf])
+        ? vkWaitForFences(ctx->device, 1, &ctx->fences[ctx->current_buf], VK_TRUE, timeout_ns)
+        : VK_SUCCESS;
     if (ctx->perf_stats_enabled) {
         clock_gettime(CLOCK_MONOTONIC, &w1);
         fprintf(stderr, "[BC250_PERF_WAIT] site=begin_picture buf=%d wait_ms=%.3f res=%d\n",
@@ -3157,6 +3182,7 @@ int gpu_compute_begin_picture(gpu_context_t *ctx, gpu_image_t render_target) {
         }
         return -1;
     }
+    atomic_store(&ctx->in_flight[ctx->current_buf], false);
     vkResetFences(ctx->device, 1, &ctx->fences[ctx->current_buf]);
 
     VkCommandBufferBeginInfo begin_info = {
@@ -3259,6 +3285,7 @@ int gpu_compute_dispatch_encode_ext(gpu_context_t *ctx, gpu_image_t render_targe
     /* Ensure reconstructed frame buffer is allocated for DPB / reference */
     if (ctx->recon_image.y_plane == VK_NULL_HANDLE || ctx->recon_image.width != (uint32_t)width || ctx->recon_image.height != (uint32_t)height) {
         if (ctx->recon_image.y_plane != VK_NULL_HANDLE) {
+            if (!previous_picture_done(ctx)) return -1;
             gpu_compute_destroy_image(ctx, ctx->recon_image, ctx->recon_memory);
             ctx->recon_memory.mapped_ptr = NULL;
             ctx->recon_memory.memory = VK_NULL_HANDLE;
@@ -3875,6 +3902,7 @@ int gpu_compute_dispatch_hevc_me(gpu_context_t *ctx, gpu_image_t render_target, 
     /* Ensure reconstructed reference frame image is allocated */
     if (ctx->recon_image.y_plane == VK_NULL_HANDLE || ctx->recon_image.width != (uint32_t)width || ctx->recon_image.height != (uint32_t)height) {
         if (ctx->recon_image.y_plane != VK_NULL_HANDLE) {
+            if (!previous_picture_done(ctx)) return -1;
             gpu_compute_destroy_image(ctx, ctx->recon_image, ctx->recon_memory);
             ctx->recon_memory.mapped_ptr = NULL;
             ctx->recon_memory.memory = VK_NULL_HANDLE;
@@ -4027,6 +4055,7 @@ int gpu_compute_end_picture(gpu_context_t *ctx) {
         if (submit_result == VK_SUCCESS) {
             clock_gettime(CLOCK_MONOTONIC, &ctx->submit_time[ctx->current_buf]);
             ctx->frames_submitted++;
+            atomic_store(&ctx->in_flight[ctx->current_buf], true);
             break;
         }
         fprintf(stderr, "[bc250-gpu] vkQueueSubmit failed: %d\n", submit_result);
@@ -4372,6 +4401,7 @@ int gpu_compute_dispatch_hevc_pipeline(gpu_context_t *ctx, gpu_image_t render_ta
     /* Ensure reconstructed reference frame image is allocated */
     if (ctx->recon_image.y_plane == VK_NULL_HANDLE || ctx->recon_image.width != (uint32_t)width || ctx->recon_image.height != (uint32_t)height) {
         if (ctx->recon_image.y_plane != VK_NULL_HANDLE) {
+            if (!previous_picture_done(ctx)) return -1;
             gpu_compute_destroy_image(ctx, ctx->recon_image, ctx->recon_memory);
             ctx->recon_memory.mapped_ptr = NULL;
             ctx->recon_memory.memory = VK_NULL_HANDLE;
@@ -4433,18 +4463,13 @@ int gpu_compute_dispatch_hevc_pipeline(gpu_context_t *ctx, gpu_image_t render_ta
         ctx->hevc_counters.transform_dispatches++;
     }
 
-    /* Stage 3: Quantization */
-    VkPipeline quant_pipe = ctx->hevc_quant_pipeline ? ctx->hevc_quant_pipeline : ctx->quantize_pipeline;
-    if (quant_pipe) {
-        uint32_t pc_quant[5] = { total_cus, 3, (uint32_t)qp, 8, 0 };
-        vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, quant_pipe);
-        vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->quantize_layout, 0, 1, &ctx->quant_desc_set, 0, NULL);
-        vkCmdPushConstants(cmd_buf, ctx->quantize_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_quant), pc_quant);
-        uint32_t wg_quant = (total_cus + 63) / 64;
-        vkCmdDispatch(cmd_buf, wg_quant, 1, 1);
-        insert_compute_barrier(cmd_buf);
-        ctx->hevc_counters.quant_dispatches++;
-    }
+    /* Stage 3, quantization, is NOT dispatched. hevc_quant.comp writes the
+     * dequantized coefficients to binding 2 and the coded block flags to
+     * binding 3; quant_desc_set, made for the H.264 quantize.comp, has the
+     * small non-zero mask in the one and nothing at all in the other. The GPU
+     * wrote through a descriptor nobody had ever filled in. Nothing reads what
+     * this stage computes yet: whoever finishes it has to give it a set of its
+     * own first. */
 
     /* Stage 4: Reconstruction update */
     if (ctx->recon_image.y_plane && render_target.y_plane) {
