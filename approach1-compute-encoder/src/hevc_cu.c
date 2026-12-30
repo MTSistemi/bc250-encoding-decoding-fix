@@ -643,11 +643,15 @@ static void read_qp_delta(hevcd_t *d)
     }
     if (value && hevcd_bypass(c))
         value = -value;
+    const int qp_bd_offset = 6 * (d->sps->bit_depth_luma - 8);
+    /* 7.4.9.14 gives the range. The code can say more, and the remainder of
+     * a negative number would then be a negative parameter. */
+    if (value < -(26 + qp_bd_offset / 2)) value = -(26 + qp_bd_offset / 2);
+    if (value > 25 + qp_bd_offset / 2) value = 25 + qp_bd_offset / 2;
     d->cu_qp_delta = value;
     /* ⚠️ The wrap is over 52 + QpBdOffsetY, not 52, and it lands on
      * -QpBdOffsetY rather than zero. Same shape at eight bits, where the
      * offset is nothing, and different at ten. */
-    const int qp_bd_offset = 6 * (d->sps->bit_depth_luma - 8);
     d->qp_y = ((d->qp_y_pred + value + 52 + 2 * qp_bd_offset)
                % (52 + qp_bd_offset)) - qp_bd_offset;
 }

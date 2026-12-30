@@ -413,6 +413,9 @@ typedef struct {
 static output_t coda[4096];
 static int n_coda = 0;
 
+/* The size the decoder was created for, in macroblocks. */
+static int dec_w, dec_h;
+
 /* Copy one frame out, cropped the way the stream asks for, into the queue. */
 static void write_out(FILE *fo, const h264d_frame_t *f, const sps_t *sp)
 {
@@ -420,7 +423,16 @@ static void write_out(FILE *fo, const h264d_frame_t *f, const sps_t *sp)
     const int w = sp->mb_width * 16 - sp->crop_left - sp->crop_right;
     const int h = sp->mb_height * 16 - sp->crop_top - sp->crop_bottom;
     const size_t n = (size_t)w * h + 2 * (size_t)(w / 2) * (h / 2);
-    if (n_coda >= 4096) return;
+    /* A parameter set sent again with another size, or with a cropping
+     * larger than the picture: there is nothing of that shape to write. */
+    const int limit = 1 << 14;
+    if (n_coda >= 4096 || w <= 0 || h <= 0
+        || sp->mb_width != dec_w || sp->mb_height != dec_h
+        || sp->crop_left < 0 || sp->crop_left > limit
+        || sp->crop_right < 0 || sp->crop_right > limit
+        || sp->crop_top < 0 || sp->crop_top > limit
+        || sp->crop_bottom < 0 || sp->crop_bottom > limit)
+        return;
 
     uint8_t *d = malloc(n);
     if (!d) return;
@@ -503,6 +515,7 @@ int main(int argc, char **argv)
     if (!fo) { perror(argv[2]); return 1; }
 
     h264_decoder_t *dec = NULL;
+    dec_w = dec_h = 0;
     uint8_t *rbsp = malloc((size_t)len);
     int fotogrammi = 0, skipped = 0;
 
@@ -766,6 +779,12 @@ int main(int argc, char **argv)
             dec = h264_decoder_create(NULL, (uint32_t)(sp->mb_width * 16),
                                       (uint32_t)(sp->mb_height * 16));
             if (!dec) return 1;
+            dec_w = sp->mb_width;
+            dec_h = sp->mb_height;
+        }
+        if (sp->mb_width != dec_w || sp->mb_height != dec_h) {
+            fprintf(stderr, "the picture changes size, not implemented\n");
+            return 3;
         }
 
         if (first_mb == 0) {
@@ -857,7 +876,7 @@ int main(int argc, char **argv)
             if (slice_type == 0) {
                 /* 8.2.4.2.1: descending PicNum, which is the order `refs`
                  * already holds. */
-                for (int k = 0; k < n; k++)
+                for (int k = 0; k < n_ref; k++)
                     list_idx[l][k] = refs[k < n_refs ? k : (n_refs > 0 ? n_refs - 1 : 0)];
             } else {
                 /* 8.2.4.2.3: by display order. Before this picture, nearest
@@ -889,7 +908,7 @@ int main(int argc, char **argv)
                     for (int k = 0; k < nd && no < 32; k++) ordered[no++] = after[k];
                     for (int k = 0; k < np && no < 32; k++) ordered[no++] = before[k];
                 }
-                for (int k = 0; k < n; k++)
+                for (int k = 0; k < n_ref; k++)
                     list_idx[l][k] = ordered[k < no ? k : (no > 0 ? no - 1 : 0)];
             }
 
@@ -902,7 +921,7 @@ int main(int argc, char **argv)
              * finds the copy the slide made. */
             int pred = frame_num;
             int ref_idx = 0;
-            for (int k = 0; k < n_mod[l] && ref_idx < n; k++) {
+            for (int k = 0; k < n_mod[l] && ref_idx < n_ref; k++) {
                 if (mod_idc[l][k] != 0 && mod_idc[l][k] != 1) {
                     fprintf(stderr, "long-term references, "
                                     "not implemented\n");
@@ -926,11 +945,11 @@ int main(int argc, char **argv)
                 }
                 const ref_t chosen = refs[found];
 
-                for (int c = n; c > ref_idx; c--)
+                for (int c = n_ref; c > ref_idx; c--)
                     list_idx[l][c] = list_idx[l][c - 1];
                 list_idx[l][ref_idx++] = chosen;
                 int n2 = ref_idx;
-                for (int c = ref_idx; c <= n; c++)
+                for (int c = ref_idx; c <= n_ref; c++)
                     if (list_idx[l][c].surface != chosen.surface)
                         list_idx[l][n2++] = list_idx[l][c];
             }

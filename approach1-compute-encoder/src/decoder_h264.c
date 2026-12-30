@@ -286,6 +286,12 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
      * first macroblock in the wrong place as soon as a slice header
      * contains an escaped byte. */
     if (bit_offset < 0 || (size_t)bit_offset >= size * 8) return -1;
+    /* What the header said is used as an index from here on. */
+    if (slice->first_mb < 0 || slice->type < 0 || slice->type > 2
+        || slice->qpy < 0 || slice->qpy > 51
+        || slice->num_ref_idx[0] < 0 || slice->num_ref_idx[0] > 32
+        || slice->num_ref_idx[1] < 0 || slice->num_ref_idx[1] > 32)
+        return -1;
     size_t first_bit = (size_t)bit_offset;
     const size_t n = br_extract_rbsp_map(d->rbsp, d->rbsp_cap, data, size,
                                          &first_bit);
@@ -296,6 +302,16 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
     d->to_reconstruct = slice->first_mb;
     d->mb_idx = slice->first_mb;
     if (d->mb_idx >= d->mb_count) return -1;
+    /* ⚠️ Where the next slice of the picture starts, this one is over. In a
+     * damaged stream it goes on, or two slices start at the same place, and
+     * with the slices decoded side by side two threads would write the same
+     * macroblocks: what one has checked, the other then changes. */
+    int end_mb = d->mb_count;
+    for (int i = 0; i < d->n_slices; i++) {
+        const int start = d->slices[i].first_mb;
+        if (start == slice->first_mb && i < number) return -1;
+        if (start > slice->first_mb && start < end_mb) end_mb = start;
+    }
     d->mb_x = d->mb_idx % d->mb_w;
     d->mb_y = d->mb_idx / d->mb_w;
 
@@ -337,8 +353,10 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
                 return -4;
 
             ADVANCE();
-            if (d->mb_idx >= d->mb_count)
+            if (d->mb_idx >= end_mb) {
+                if (end_mb < d->mb_count) return -4;
                 break;
+            }
         }
     } else {
         /* Clause 7.3.4. A run of skipped macroblocks is counted, not
@@ -354,7 +372,7 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
                 int skips = (int)br_read_ue(&d->br);
                 const int n_skips = skips;
                 while (skips-- > 0) {
-                    if (d->mb_idx >= d->mb_count) return -1;
+                    if (d->mb_idx >= end_mb) return -1;
                     d->slice_of_mb[d->mb_idx] = (uint8_t)number;
                     if (h264d_cavlc_skip(d)) return -5;
                     count++;
@@ -364,7 +382,7 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
                 if (n_skips > 0 && !br_more_rbsp_data(&d->br))
                     break;
             }
-            if (d->mb_idx >= d->mb_count) break;
+            if (d->mb_idx >= end_mb) break;
             if (br_overrun(&d->br)) return -4;
 
             d->slice_of_mb[d->mb_idx] = (uint8_t)number;
@@ -374,7 +392,7 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
             if (trace) trace_mb(d);
 
             ADVANCE();
-            if (d->mb_idx >= d->mb_count) break;
+            if (d->mb_idx >= end_mb) break;
             if (!br_more_rbsp_data(&d->br)) break;
         }
         if (br_overrun(&d->br)) return -4;

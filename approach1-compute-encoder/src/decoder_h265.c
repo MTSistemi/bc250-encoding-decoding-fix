@@ -211,6 +211,28 @@ static int open_picture(hevcd_t *d, const hevc_sps_t *sps, int poc)
     return 0;
 }
 
+/* Can this picture be read as a reference of the one being decoded?
+ *
+ * ⚠️ A damaged or a hostile stream can name anything. The picture itself, by
+ * repeating its order count: motion compensation would then wait for rows
+ * that only this very thread can finish, and the application hangs for good.
+ * Or a picture of another size, left over from before the sequence changed:
+ * its planes and its motion field would be read past their end. */
+static bool usable_ref(const hevcd_img_t *cur, const hevcd_img_t *g)
+{
+    return g && g != cur && g->n_planes == cur->n_planes
+        && g->stride[0] == cur->stride[0] && g->n_mvf == cur->n_mvf;
+}
+
+static const hevcd_img_t *first_usable(const hevcd_img_t *cur,
+                                       const hevc_slice_t *sl, int l)
+{
+    for (int i = 0; i < sl->explicit_n_refs[l] && i < 16; i++)
+        if (usable_ref(cur, sl->explicit_ref_pic[l][i]))
+            return sl->explicit_ref_pic[l][i];
+    return NULL;
+}
+
 /* 8.3.4: the lists are the pictures before this one, then the ones after,
  * then the long-term ones, repeated into a temporary list at least as long
  * as the slice header asked for. Each list is then either that, in order,
@@ -225,15 +247,23 @@ static int open_picture(hevcd_t *d, const hevc_sps_t *sps, int poc)
  * passes them instead, with which entries are long-term. */
 static void build_lists(hevcd_t *d, const hevc_slice_t *sl)
 {
+    const hevcd_img_t *cur = d->current;
     if (sl->has_explicit_rpl) {
         for (int l = 0; l < 2; l++) {
-            d->n_refs[l] = sl->explicit_n_refs[l];
-            for (int i = 0; i < d->n_refs[l]; i++) {
-                d->ref_pic[l][i] = (const hevcd_img_t *)sl->explicit_ref_pic[l][i];
+            d->n_refs[l] = 0;
+            for (int i = 0; i < sl->explicit_n_refs[l] && i < 16; i++) {
+                const hevcd_img_t *g = sl->explicit_ref_pic[l][i];
+                if (!usable_ref(cur, g)) g = NULL;
+                /* The index is a pointer: an entry that cannot be read is
+                 * replaced by the one before it, not taken out. */
+                if (!g) g = i ? d->ref_pic[l][i - 1] : first_usable(cur, sl, l);
+                if (!g) break;
+                d->ref_pic[l][i] = g;
                 d->ref_is_lt[l][i] = sl->explicit_lt[l][i];
+                d->n_refs[l] = i + 1;
             }
         }
-        d->col = (const hevcd_img_t *)sl->explicit_col;
+        d->col = usable_ref(cur, sl->explicit_col) ? sl->explicit_col : NULL;
     } else {
         const hevc_st_rps_t *r = &sl->st_rps;
         const hevcd_img_t *before[16], *after[16], *lt[32];
@@ -242,18 +272,18 @@ static void build_lists(hevcd_t *d, const hevc_slice_t *sl)
         for (int i = 0; i < r->num_negative && np < 16; i++) {
             if (!r->used[i]) continue;
             const hevcd_img_t *g = find_img(d, sl->poc + r->delta_poc[i]);
-            if (g) before[np++] = g;
+            if (usable_ref(cur, g)) before[np++] = g;
         }
         for (int i = r->num_negative; i < r->num_negative + r->num_positive
                  && nd < 16; i++) {
             if (!r->used[i]) continue;
             const hevcd_img_t *g = find_img(d, sl->poc + r->delta_poc[i]);
-            if (g) after[nd++] = g;
+            if (usable_ref(cur, g)) after[nd++] = g;
         }
         for (int i = 0; i < sl->num_lt && nl < 32; i++) {
             if (!sl->lt_used[i]) continue;
             const hevcd_img_t *g = find_lt(d, sl, i, d->current);
-            if (g) lt[nl++] = g;
+            if (usable_ref(cur, g)) lt[nl++] = g;
         }
 
         for (int l = 0; l < 2; l++) {
@@ -504,6 +534,11 @@ static int prepare_picture(hevcd_t *d, const hevc_sps_t *sps,
 
     d->sps = sps;
     d->pps = pps;
+    /* ⚠️ Here and not with the first slice: a picture whose slices are all
+     * refused is still ended, and its motion field is cleared with these.
+     * Left at the size of the picture before, that wrote past the end. */
+    d->min_pu_width = sps->width >> 2;
+    d->min_pu_height = sps->height >> 2;
     if (!d->current) return 5;
 
     /* 7.4.5, once per picture: the PPS's lists when it sends them, the
@@ -570,6 +605,9 @@ static int walk_slice(hevcd_t *d, const hevc_sps_t *sps,
         || !d->rs_to_ts || !d->min_tb_addr_zs)
         return 5;
     if (!d->current) return 5;
+    if (sl->segment_address < 0 || sl->segment_address >= sps->ctb_count)
+        return 5;
+    if (sl->qp < -6 * (sps->bit_depth_luma - 8) || sl->qp > 51) return 5;
     d->slice = sl;
 
     /* ⚠️ Kept because the filters run after every slice has been read,
@@ -591,8 +629,6 @@ static int walk_slice(hevcd_t *d, const hevc_sps_t *sps,
         f->across_slices = sl->loop_filter_across_slices ? 1 : 0;
     }
 
-    d->min_pu_width = sps->width >> 2;
-    d->min_pu_height = sps->height >> 2;
     /* Does this segment begin a tile, or a coding tree row under
      * wavefront? Both 8.6.1 and 9.3.1 ask, and both let the answer
      * outrank the dependent-segment rule. */
@@ -888,6 +924,9 @@ int hevc_decoder_begin_frame(hevc_decoder_t *h, int k, const hevc_sps_t *sps,
 {
     if (k < 0 || k >= HEVC_DECODER_FRAMES) return -1;
     hevc_frame_t *f = &h->f[k];
+    /* A picture its caller never ended, because its slices were refused:
+     * ended now, or the pictures that refer to it wait for ever. */
+    if (f->is_open) hevc_decoder_end_frame(h, k);
     f->sps = *sps;
     f->pps = *pps;
 
@@ -916,7 +955,15 @@ int hevc_decoder_begin_frame(hevc_decoder_t *h, int k, const hevc_sps_t *sps,
 
     /* ⚠️ Here and not in walk_slice(): once per picture, not once per
      * slice. See prepare_picture(). */
-    if (prepare_picture(&f->d, &f->sps, &f->pps)) return -1;
+    if (prepare_picture(&f->d, &f->sps, &f->pps)) {
+        /* Nobody will ever decode it: later pictures must not find it, and
+         * one that already did must not wait for it. */
+        pthread_mutex_lock(&h->dpb);
+        f->d.current->is_valid = false;
+        pthread_mutex_unlock(&h->dpb);
+        hevcd_rows_ready(f->d.current, f->sps.ctb_height);
+        return -1;
+    }
     f->is_open = true;
     return 0;
 }

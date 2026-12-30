@@ -222,10 +222,19 @@ static void predict_list(h264_decoder_t *d, int b, int w4, int h4, int list_idx,
 {
     const h264d_mb_t *m = &d->mbs[d->mb_idx];
     const int slot = m->ref[list_idx][h264d_part8(b)];
-    const h264d_frame_t *ref_pic = &d->dpb[slot];
     const int16_t *mv = m->mv[list_idx][b];
     const int bx = b & 3, by = b >> 2;
     const int w = w4 * 4, h = h4 * 4;
+
+    /* A damaged stream can name a picture that is not there: grey, instead
+     * of reading in front of the frame store. */
+    if (slot < 0 || slot >= H264D_DPB_SIZE) {
+        memset(yb, 128, (size_t)w * h);
+        memset(cbb, 128, (size_t)(w / 2) * (h / 2));
+        memset(crb, 128, (size_t)(w / 2) * (h / 2));
+        return;
+    }
+    const h264d_frame_t *ref_pic = &d->dpb[slot];
 
     const int px = d->mb_x * 16 + bx * 4;
     const int py = d->mb_y * 16 + by * 4;

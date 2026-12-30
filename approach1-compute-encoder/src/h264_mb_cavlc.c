@@ -100,12 +100,14 @@ static int nc_di(const h264_decoder_t *d, int block, int plane, bool chroma)
 /* ------------------------------------------------------ syntax elements */
 
 /* te(v), clause 9.1.1: one inverted bit when the range is two, otherwise
- * an ordinary Exp-Golomb code. */
+ * an ordinary Exp-Golomb code. ⚠️ The code can say any number: one past the
+ * range is a damaged stream, and comes back as -1. */
 static int read_te(br_t *br, int cap)
 {
     if (cap <= 1) return 0;
     if (cap == 2) return 1 - (int)br_read1(br);
-    return (int)br_read_ue(br);
+    const uint32_t v = br_read_ue(br);
+    return v < (uint32_t)cap ? (int)v : -1;
 }
 
 /* me(v), clause 9.1.2: an Exp-Golomb code mapped through Table 9-4. */
@@ -243,10 +245,11 @@ static int read_motion(h264_decoder_t *d, h264d_mb_t *m, bool bslice,
     if (m->type == H264D_MB_P_8x8 || m->type == H264D_MB_B_8x8) {
         h264d_sub_t sub[4];
         for (int i = 0; i < 4; i++) {
-            const int s = (int)br_read_ue(br);
+            const uint32_t s = br_read_ue(br);
+            if (s > (bslice ? 12u : 3u)) return 1;
             m->sub_type[i] = (int8_t)s;
-            sub[i] = bslice ? h264d_sub_b[s >= 0 && s < 13 ? s : 12]
-                            : h264d_sub_p[s >= 0 && s < 4 ? s : 3];
+            sub[i] = bslice ? h264d_sub_b[s]
+                            : h264d_sub_p[s];
             if (bslice && s == 0) {
                 if (!d->pic.direct_8x8_inference) below_8x8 = true;
             } else if (sub[i].w4 < 2 || sub[i].h4 < 2) {
@@ -316,6 +319,7 @@ static int read_motion(h264_decoder_t *d, h264d_mb_t *m, bool bslice,
             /* P_8x8ref0 pins every partition to reference zero and signals
              * nothing. It exists only in CAVLC. */
             const int r = ref0_forced ? 0 : read_te(br, cap);
+            if (r < 0) return 1;
             part[i].ref[list_idx] = (int8_t)r;
             for (int k = 0; k < part[i].n; k++) {
                 const int b = part[i].blk[k];
@@ -395,7 +399,10 @@ int h264d_decode_mb_cavlc(h264_decoder_t *d)
     const bool bslice = d->slice.type == 1;
     const bool islice = d->slice.type == 2;
 
-    int t = (int)br_read_ue(br);
+    /* Tables 7-11, 7-13 and 7-14: past the last type there is nothing. */
+    const uint32_t mb_type = br_read_ue(br);
+    if (mb_type > (islice ? 25u : bslice ? 48u : 30u)) return 1;
+    const int t = (int)mb_type;
 
     int i16_mode = -1;
     bool ref0_forced = false;
@@ -474,7 +481,9 @@ int h264d_decode_mb_cavlc(h264_decoder_t *d)
                 }
             }
         }
-        m->chroma_pred_mode = (int8_t)br_read_ue(br);
+        const uint32_t chroma = br_read_ue(br);
+        if (chroma > 3) return 1;
+        m->chroma_pred_mode = (int8_t)chroma;
     } else {
         if (read_motion(d, m, bslice, t, ref0_forced) != 0)
             return 1;

@@ -178,6 +178,12 @@ static inline void h264d_cabac_init_engine(h264d_cabac_t *c,
     c->range = 510;
     h264d_cabac_refill(c);          /* at least 48 bits */
     c->cache_bits -= 9;             /* the top nine are codIOffset */
+    /* ⚠️ 9.3.1.2 forbids 510 and 511, and a damaged stream can start with
+     * them. With an offset that is not below the range every later division
+     * in h264d_cabac_bypass_n() gives more bits than it was asked for, and
+     * those are used as indices. */
+    if (c->value >= ((uint64_t)510 << c->cache_bits))
+        c->value -= (uint64_t)2 << c->cache_bits;
 }
 
 static inline void h264d_cabac_init(h264d_cabac_t *c,
