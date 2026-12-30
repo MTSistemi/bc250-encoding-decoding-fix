@@ -495,6 +495,21 @@ static void drain(FILE *fo)
         }                                                                 \
     } while (0)
 
+/* However the program ends. ⚠️ It matters when it is not a program: the fuzzer
+ * calls it again and again in one process, and with a file left open for every
+ * stream refused it soon could not open any more, and tested nothing. */
+static void close_output(FILE **f)
+{
+    if (!*f) return;
+    drain(*f);
+    fclose(*f);
+}
+static void close_input(FILE **f) { if (*f) fclose(*f); }
+static void close_decoder(h264_decoder_t **d) { h264_decoder_destroy(*d); }
+static void free_bytes(uint8_t **p) { free(*p); }
+static void free_slices(h264d_slice_input_t **p) { free(*p); }
+#define AT_THE_END(f) __attribute__((cleanup(f)))
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -502,21 +517,23 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    FILE *fi = fopen(argv[1], "rb");
+    memset(sps_store, 0, sizeof sps_store);
+    memset(pps_store, 0, sizeof pps_store);
+
+    AT_THE_END(close_input) FILE *fi = fopen(argv[1], "rb");
     if (!fi) { perror(argv[1]); return 1; }
     fseek(fi, 0, SEEK_END);
     long len = ftell(fi);
     fseek(fi, 0, SEEK_SET);
-    uint8_t *buf = malloc((size_t)len);
+    AT_THE_END(free_bytes) uint8_t *buf = malloc((size_t)len);
     if (!buf || fread(buf, 1, (size_t)len, fi) != (size_t)len) return 1;
-    fclose(fi);
 
-    FILE *fo = fopen_wb(argv[2]);
+    AT_THE_END(close_output) FILE *fo = fopen_wb(argv[2]);
     if (!fo) { perror(argv[2]); return 1; }
 
-    h264_decoder_t *dec = NULL;
+    AT_THE_END(close_decoder) h264_decoder_t *dec = NULL;
     dec_w = dec_h = 0;
-    uint8_t *rbsp = malloc((size_t)len);
+    AT_THE_END(free_bytes) uint8_t *rbsp = malloc((size_t)len);
     int fotogrammi = 0, skipped = 0;
 
     /* Reference pictures, newest first, as the sliding window keeps them. */
@@ -529,7 +546,7 @@ int main(int argc, char **argv)
     int current_reference = 0, current_poc = 0, current_frame_num = 0;
     int n_mmco_expected = 0, mmco_op_expected[32], mmco_val_expected[32];
     /* The slices of the picture being read, decoded together when it ends. */
-    h264d_slice_input_t *ready = NULL;
+    AT_THE_END(free_slices) h264d_slice_input_t *ready = NULL;
     int n_ready = 0, cap_ready = 0;
     int n_mmco_previous = 0, mmco_op_previous[32], mmco_val_previous[32];
 
@@ -1038,11 +1055,6 @@ int main(int argc, char **argv)
         }
     }
 
-    drain(fo);
-    fclose(fo);
-    h264_decoder_destroy(dec);
-    free(buf);
-    free(rbsp);
     printf("%d pictures decoded, %d slices refused\n", fotogrammi, skipped);
     if (fotogrammi > 0) {
         const double ms = (double)decode_time / 1e6;

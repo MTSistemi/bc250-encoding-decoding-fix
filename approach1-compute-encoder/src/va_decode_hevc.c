@@ -502,7 +502,10 @@ static void fill_slice(const VAPictureParameterBufferHEVC *pp,
     }
 
     sl->data_bit_offset = (size_t)sp->slice_data_byte_offset << 3;
-    sl->num_entry_point_offsets = sp->num_entry_point_offsets;
+    /* ⚠️ Not the count VA gives: it comes without the offsets themselves, and
+     * a count with nothing behind it sends every substream after the first to
+     * the wrong place. Whoever reads the header again fills in both. */
+    sl->num_entry_point_offsets = 0;
 
     /* Build explicit reference picture lists from RefPicList[2][15] */
     sl->has_explicit_rpl = true;
@@ -595,6 +598,9 @@ VAStatus bc250_hevc_dec_check(bc250_context *c)
     fill_sps(pp, &sps);
     if (sps.width != c->width || sps.height != c->height)
         return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+    hevc_pps_t pps;
+    fill_pps(pp, &pps);
+    if (!hevc_ps_usable(&sps, &pps)) return VA_STATUS_ERROR_INVALID_PARAMETER;
     return VA_STATUS_SUCCESS;
 }
 

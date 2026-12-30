@@ -290,7 +290,12 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
     if (slice->first_mb < 0 || slice->type < 0 || slice->type > 2
         || slice->qpy < 0 || slice->qpy > 51
         || slice->num_ref_idx[0] < 0 || slice->num_ref_idx[0] > 32
-        || slice->num_ref_idx[1] < 0 || slice->num_ref_idx[1] > 32)
+        || slice->num_ref_idx[1] < 0 || slice->num_ref_idx[1] > 32
+        || (slice->type != 2
+            && (slice->luma_log2_weight_denom < 0
+                || slice->luma_log2_weight_denom > 7
+                || slice->chroma_log2_weight_denom < 0
+                || slice->chroma_log2_weight_denom > 7)))
         return -1;
     size_t first_bit = (size_t)bit_offset;
     const size_t n = br_extract_rbsp_map(d->rbsp, d->rbsp_cap, data, size,

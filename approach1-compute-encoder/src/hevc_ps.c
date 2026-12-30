@@ -22,6 +22,18 @@ enum {
     PS_NONSENSE = -3,         /* outside what the standard allows */
 };
 
+/* An unsigned Exp-Golomb value as an int.
+ *
+ * ⚠️ With a top. The largest ones do not fit an int and came out negative:
+ * smaller than every limit they were compared with, and then an index. No
+ * element of these headers comes near this figure, and eight times it still
+ * fits. */
+static int read_ue(br_t *br)
+{
+    const uint32_t v = br_read_ue(br);
+    return v < (1u << 27) ? (int)v : 1 << 27;
+}
+
 /* ------------------------------------------------------- profile_tier_level */
 
 /* Clause 7.3.3. Nothing in it changes how a picture decodes at Main
@@ -97,7 +109,7 @@ static int read_scaling_list(br_t *br, hevc_scaling_t *s)
         const int count = (size == 0) ? 16 : 64;
         for (int mat = 0; mat < 6; mat += step) {
             if (!br_read1(br)) {                 /* pred_mode_flag */
-                const int delta = (int)br_read_ue(br);
+                const int delta = read_ue(br);
                 const int ref = mat - delta * step;
                 if (ref < 0) return PS_NONSENSE;
                 if (!delta) {
@@ -148,7 +160,7 @@ static int read_st_rps(br_t *br, hevc_st_rps_t *out,
     if (from_previous) {
         int delta_idx = 1;
         if (idx == count)
-            delta_idx = (int)br_read_ue(br) + 1;
+            delta_idx = read_ue(br) + 1;
         if (idx - delta_idx < 0)
             return PS_NONSENSE;
         const hevc_st_rps_t *ref_pic = &previous_ones[idx - delta_idx];
@@ -157,7 +169,7 @@ static int read_st_rps(br_t *br, hevc_st_rps_t *out,
             return PS_NONSENSE;
 
         const int sign = br_read1(br) ? -1 : 1;
-        const int abs_delta = (int)br_read_ue(br) + 1;
+        const int abs_delta = read_ue(br) + 1;
         const int delta_rps = sign * abs_delta;
 
         bool used_flag[HEVC_MAX_RPS * 2 + 1] = { false };
@@ -216,8 +228,8 @@ static int read_st_rps(br_t *br, hevc_st_rps_t *out,
         return br_overrun(br) ? PS_TRUNCATED : PS_OK;
     }
 
-    const int neg = (int)br_read_ue(br);
-    const int pos = (int)br_read_ue(br);
+    const int neg = read_ue(br);
+    const int pos = read_ue(br);
     if (neg > HEVC_MAX_RPS || pos > HEVC_MAX_RPS)
         return PS_NONSENSE;
     out->num_negative = neg;
@@ -225,13 +237,13 @@ static int read_st_rps(br_t *br, hevc_st_rps_t *out,
 
     int poc = 0;
     for (int i = 0; i < neg; i++) {
-        poc -= (int)br_read_ue(br) + 1;
+        poc -= read_ue(br) + 1;
         out->delta_poc[i] = poc;
         out->used[i] = br_read1(br) != 0;
     }
     poc = 0;
     for (int i = 0; i < pos; i++) {
-        poc += (int)br_read_ue(br) + 1;
+        poc += read_ue(br) + 1;
         out->delta_poc[neg + i] = poc;
         out->used[neg + i] = br_read1(br) != 0;
     }
@@ -255,29 +267,29 @@ int hevc_ps_read_sps(hevc_sps_t *out, const uint8_t *rbsp, size_t n)
     const int r = read_ptl(&br, max_sub);
     if (r) return r;
 
-    s.sps_id = (int)br_read_ue(&br);
+    s.sps_id = read_ue(&br);
     if (s.sps_id < 0 || s.sps_id > 15) return PS_NONSENSE;
 
-    s.chroma_format_idc = (int)br_read_ue(&br);
+    s.chroma_format_idc = read_ue(&br);
     if (s.chroma_format_idc == 3)
         s.separate_colour_plane = br_read1(&br) != 0;
     if (s.chroma_format_idc != 1) return PS_UNSUPPORTED;   /* 4:2:0 only */
 
-    s.width = (int)br_read_ue(&br);
-    s.height = (int)br_read_ue(&br);
+    s.width = read_ue(&br);
+    s.height = read_ue(&br);
     if (s.width <= 0 || s.height <= 0 || s.width > 16384 || s.height > 16384)
         return PS_NONSENSE;
 
     if (br_read1(&br)) {                    /* conformance_window_flag */
         /* In chroma units, which at 4:2:0 is half a luma sample each way. */
-        s.crop_left = (int)br_read_ue(&br) * 2;
-        s.crop_right = (int)br_read_ue(&br) * 2;
-        s.crop_top = (int)br_read_ue(&br) * 2;
-        s.crop_bottom = (int)br_read_ue(&br) * 2;
+        s.crop_left = read_ue(&br) * 2;
+        s.crop_right = read_ue(&br) * 2;
+        s.crop_top = read_ue(&br) * 2;
+        s.crop_bottom = read_ue(&br) * 2;
     }
 
-    s.bit_depth_luma = 8 + (int)br_read_ue(&br);
-    s.bit_depth_chroma = 8 + (int)br_read_ue(&br);
+    s.bit_depth_luma = 8 + read_ue(&br);
+    s.bit_depth_chroma = 8 + read_ue(&br);
     /* ⚠️ Main and Main 10, and the two depths must be equal. Every
      * template in the decoder is built for eight and for ten, and every
      * line that picks between them reads the LUMA depth. A stream with
@@ -287,25 +299,25 @@ int hevc_ps_read_sps(hevc_sps_t *out, const uint8_t *rbsp, size_t n)
         || s.bit_depth_chroma != s.bit_depth_luma)
         return PS_UNSUPPORTED;
 
-    s.log2_max_poc_lsb = 4 + (int)br_read_ue(&br);
+    s.log2_max_poc_lsb = 4 + read_ue(&br);
     if (s.log2_max_poc_lsb < 4 || s.log2_max_poc_lsb > 16) return PS_NONSENSE;
 
     const bool per_sub_layer = br_read1(&br) != 0;
     for (int i = per_sub_layer ? 0 : max_sub; i <= max_sub; i++) {
-        s.max_dec_pic_buffering = (int)br_read_ue(&br) + 1;
-        s.num_reorder_pics = (int)br_read_ue(&br);
-        s.max_latency_increase_plus1 = (int)br_read_ue(&br);
+        s.max_dec_pic_buffering = read_ue(&br) + 1;
+        s.num_reorder_pics = read_ue(&br);
+        s.max_latency_increase_plus1 = read_ue(&br);
     }
 
-    s.log2_min_cb = 3 + (int)br_read_ue(&br);
-    s.log2_ctb = s.log2_min_cb + (int)br_read_ue(&br);
-    s.log2_min_tb = 2 + (int)br_read_ue(&br);
-    s.log2_max_tb = s.log2_min_tb + (int)br_read_ue(&br);
+    s.log2_min_cb = 3 + read_ue(&br);
+    s.log2_ctb = s.log2_min_cb + read_ue(&br);
+    s.log2_min_tb = 2 + read_ue(&br);
+    s.log2_max_tb = s.log2_min_tb + read_ue(&br);
     if (s.log2_ctb < 4 || s.log2_ctb > 6 || s.log2_min_cb < 3
         || s.log2_min_tb < 2 || s.log2_max_tb > 5 || s.log2_max_tb > s.log2_ctb)
         return PS_NONSENSE;
-    s.max_transform_hierarchy_depth_inter = (int)br_read_ue(&br);
-    s.max_transform_hierarchy_depth_intra = (int)br_read_ue(&br);
+    s.max_transform_hierarchy_depth_inter = read_ue(&br);
+    s.max_transform_hierarchy_depth_intra = read_ue(&br);
 
     s.scaling_list_enabled = br_read1(&br) != 0;
     if (s.scaling_list_enabled) {
@@ -326,12 +338,12 @@ int hevc_ps_read_sps(hevc_sps_t *out, const uint8_t *rbsp, size_t n)
     if (s.pcm_enabled) {
         s.pcm_bit_depth_luma = 1 + (int)br_read(&br, 4);
         s.pcm_bit_depth_chroma = 1 + (int)br_read(&br, 4);
-        s.log2_min_pcm_cb = 3 + (int)br_read_ue(&br);
-        s.log2_max_pcm_cb = s.log2_min_pcm_cb + (int)br_read_ue(&br);
+        s.log2_min_pcm_cb = 3 + read_ue(&br);
+        s.log2_max_pcm_cb = s.log2_min_pcm_cb + read_ue(&br);
         s.pcm_loop_filter_disabled = br_read1(&br) != 0;
     }
 
-    s.num_st_rps = (int)br_read_ue(&br);
+    s.num_st_rps = read_ue(&br);
     if (s.num_st_rps < 0 || s.num_st_rps > 64) return PS_NONSENSE;
     for (int i = 0; i < s.num_st_rps; i++) {
         const int e = read_st_rps(&br, &s.st_rps[i], s.st_rps, i, s.num_st_rps);
@@ -340,7 +352,7 @@ int hevc_ps_read_sps(hevc_sps_t *out, const uint8_t *rbsp, size_t n)
 
     s.long_term_ref_pics_present = br_read1(&br) != 0;
     if (s.long_term_ref_pics_present) {
-        s.num_long_term_sps = (int)br_read_ue(&br);
+        s.num_long_term_sps = read_ue(&br);
         if (s.num_long_term_sps > 32) return PS_NONSENSE;
         for (int i = 0; i < s.num_long_term_sps; i++) {
             s.lt_ref_pic_poc_lsb_sps[i] =
@@ -392,6 +404,72 @@ int hevc_ps_read_sps(hevc_sps_t *out, const uint8_t *rbsp, size_t n)
     return PS_OK;
 }
 
+/* ------------------------------------------------------------ what is usable */
+
+static bool within(int v, int low, int high) { return v >= low && v <= high; }
+
+/* The limits of 7.4.3.2 and 7.4.3.3 on everything the decoder uses as a size,
+ * a shift or an index.
+ *
+ * ⚠️ Asked by the decoder for every picture, not by the parsers above: with
+ * VA-API the application takes the parameter sets apart and hands over the
+ * numbers, so nothing in this file ever sees the bitstream they came from. */
+bool hevc_ps_usable(const hevc_sps_t *s, const hevc_pps_t *p)
+{
+    if (s->chroma_format_idc != 1
+        || (s->bit_depth_luma != 8 && s->bit_depth_luma != 10)
+        || s->bit_depth_chroma != s->bit_depth_luma
+        || !within(s->width, 8, 16384) || !within(s->height, 8, 16384)
+        || !within(s->log2_max_poc_lsb, 4, 16))
+        return false;
+    if (!within(s->log2_ctb, 4, 6) || !within(s->log2_min_cb, 3, s->log2_ctb)
+        || !within(s->log2_min_tb, 2, s->log2_min_cb - 1)
+        || !within(s->log2_max_tb, s->log2_min_tb, s->log2_ctb < 5 ? s->log2_ctb : 5))
+        return false;
+    /* A picture is a whole number of the smallest coding blocks. The maps are
+     * sized on that: a block across the edge would be written outside. */
+    const int cb = (1 << s->log2_min_cb) - 1;
+    if ((s->width & cb) || (s->height & cb)) return false;
+    const int depth = s->log2_ctb - s->log2_min_tb;
+    if (!within(s->max_transform_hierarchy_depth_inter, 0, depth)
+        || !within(s->max_transform_hierarchy_depth_intra, 0, depth))
+        return false;
+    if (s->pcm_enabled
+        && (!within(s->pcm_bit_depth_luma, 1, s->bit_depth_luma)
+            || !within(s->pcm_bit_depth_chroma, 1, s->bit_depth_chroma)
+            || !within(s->log2_max_pcm_cb, 3, 5)
+            || !within(s->log2_min_pcm_cb, 3, s->log2_max_pcm_cb)))
+        return false;
+    if (!within(s->num_st_rps, 0, 64) || !within(s->num_long_term_sps, 0, 32))
+        return false;
+
+    return within(p->init_qp, -6 * (s->bit_depth_luma - 8), 51)
+        && (!p->cu_qp_delta_enabled
+            || within(p->diff_cu_qp_delta_depth, 0, s->log2_ctb - s->log2_min_cb))
+        && within(p->cb_qp_offset, -12, 12) && within(p->cr_qp_offset, -12, 12)
+        && within(p->log2_parallel_merge_level, 2, s->log2_ctb)
+        && within(p->num_tile_columns, 1, 32) && within(p->num_tile_rows, 1, 32);
+}
+
+/* The same for what an independent slice header carries, 7.4.7.1. */
+bool hevc_slice_usable(const hevc_slice_t *s, const hevc_pps_t *p)
+{
+    if (!within(s->type, 0, 2) || !within(s->cb_qp_offset, -12, 12)
+        || !within(s->cr_qp_offset, -12, 12)
+        || !within(s->beta_offset, -12, 12) || !within(s->tc_offset, -12, 12))
+        return false;
+    if (s->type == 2) return true;
+    if (!within(s->num_ref_idx[0], 0, 15) || !within(s->num_ref_idx[1], 0, 15)
+        || !within(s->five_minus_max_num_merge_cand, 0, 4))
+        return false;
+    /* ⚠️ Only when it means something: ffmpeg writes 255 there otherwise. */
+    if (s->temporal_mvp_enabled && !within(s->collocated_ref_idx, 0, 15))
+        return false;
+    return !(s->type == 1 ? p->weighted_pred : p->weighted_bipred)
+        || (within(s->luma_log2_weight_denom, 0, 7)
+            && within(s->chroma_log2_weight_denom, 0, 7));
+}
+
 /* --------------------------------------------------------------------- PPS */
 
 int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n)
@@ -403,8 +481,8 @@ int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n)
     hevc_pps_t p;
     memset(&p, 0, sizeof(p));
 
-    p.pps_id = (int)br_read_ue(&br);
-    p.sps_id = (int)br_read_ue(&br);
+    p.pps_id = read_ue(&br);
+    p.sps_id = read_ue(&br);
     if (p.pps_id < 0 || p.pps_id > 63 || p.sps_id < 0 || p.sps_id > 15)
         return PS_NONSENSE;
 
@@ -413,14 +491,14 @@ int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n)
     p.num_extra_slice_header_bits = (int)br_read(&br, 3);
     p.sign_data_hiding = br_read1(&br) != 0;
     p.cabac_init_present = br_read1(&br) != 0;
-    p.num_ref_idx_default[0] = (int)br_read_ue(&br) + 1;
-    p.num_ref_idx_default[1] = (int)br_read_ue(&br) + 1;
+    p.num_ref_idx_default[0] = read_ue(&br) + 1;
+    p.num_ref_idx_default[1] = read_ue(&br) + 1;
     p.init_qp = 26 + br_read_se(&br);
     p.constrained_intra_pred = br_read1(&br) != 0;
     p.transform_skip_enabled = br_read1(&br) != 0;
     p.cu_qp_delta_enabled = br_read1(&br) != 0;
     if (p.cu_qp_delta_enabled)
-        p.diff_cu_qp_delta_depth = (int)br_read_ue(&br);
+        p.diff_cu_qp_delta_depth = read_ue(&br);
     p.cb_qp_offset = br_read_se(&br);
     p.cr_qp_offset = br_read_se(&br);
     p.slice_chroma_qp_offsets_present = br_read1(&br) != 0;
@@ -444,16 +522,16 @@ int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n)
     p.num_tile_rows = 1;
     p.loop_filter_across_tiles = true;
     if (p.tiles_enabled) {
-        p.num_tile_columns = (int)br_read_ue(&br) + 1;
-        p.num_tile_rows = (int)br_read_ue(&br) + 1;
+        p.num_tile_columns = read_ue(&br) + 1;
+        p.num_tile_rows = read_ue(&br) + 1;
         if (p.num_tile_columns > 32 || p.num_tile_rows > 32)
             return PS_NONSENSE;
         p.uniform_spacing = br_read1(&br) != 0;
         if (!p.uniform_spacing) {
             for (int i = 0; i < p.num_tile_columns - 1; i++)
-                p.column_width[i] = (int)br_read_ue(&br) + 1;
+                p.column_width[i] = read_ue(&br) + 1;
             for (int i = 0; i < p.num_tile_rows - 1; i++)
-                p.row_height[i] = (int)br_read_ue(&br) + 1;
+                p.row_height[i] = read_ue(&br) + 1;
         }
         p.loop_filter_across_tiles = br_read1(&br) != 0;
     }
@@ -476,7 +554,7 @@ int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n)
     }
 
     p.lists_modification_present = br_read1(&br) != 0;
-    p.log2_parallel_merge_level = 2 + (int)br_read_ue(&br);
+    p.log2_parallel_merge_level = 2 + read_ue(&br);
     p.slice_segment_header_extension_present = br_read1(&br) != 0;
 
     if (br_overrun(&br)) return PS_TRUNCATED;
@@ -495,7 +573,7 @@ int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n)
  * anything. */
 static void read_weights(br_t *br, hevc_slice_t *s, bool chroma)
 {
-    s->luma_log2_weight_denom = (int)br_read_ue(br);
+    s->luma_log2_weight_denom = read_ue(br);
     s->chroma_log2_weight_denom = s->luma_log2_weight_denom;
     if (chroma)
         s->chroma_log2_weight_denom += br_read_se(br);
@@ -559,7 +637,7 @@ int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
     if (hevc_nal_e_irap(nal_type))
         s.no_output_of_prior_pics = br_read1(&br) != 0;
 
-    s.pps_id = (int)br_read_ue(&br);
+    s.pps_id = read_ue(&br);
     if (s.pps_id < 0 || s.pps_id > 63 || !pps_store[s.pps_id].valid)
         return PS_NONSENSE;
     const hevc_pps_t *pps = &pps_store[s.pps_id];
@@ -590,7 +668,7 @@ int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
     for (int i = 0; i < pps->num_extra_slice_header_bits; i++)
         br_read1(&br);
 
-    s.type = (int)br_read_ue(&br);
+    s.type = read_ue(&br);
     if (s.type < 0 || s.type > 2) return PS_NONSENSE;
 
     if (pps->output_flag_present)
@@ -628,8 +706,8 @@ int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
         if (sps->long_term_ref_pics_present) {
             int n_sps = 0;
             if (sps->num_long_term_sps > 0)
-                n_sps = (int)br_read_ue(&br);
-            const int n_pics = (int)br_read_ue(&br);
+                n_sps = read_ue(&br);
+            const int n_pics = read_ue(&br);
             if (n_sps > sps->num_long_term_sps || n_sps + n_pics > 32)
                 return PS_NONSENSE;
             s.num_lt = n_sps + n_pics;
@@ -648,7 +726,7 @@ int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
                 }
                 s.lt_msb_present[i] = br_read1(&br) != 0;
                 const int delta = s.lt_msb_present[i]
-                                  ? (int)br_read_ue(&br) : 0;
+                                  ? read_ue(&br) : 0;
                 /* 7-52: the cycles accumulate, except at the first entry
                  * and at the first one sent in the header rather than
                  * taken from the SPS - each group starts over. */
@@ -671,9 +749,9 @@ int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
 
     if (s.type != 2) {                       /* P or B */
         if (br_read1(&br)) {                 /* num_ref_idx_active_override */
-            s.num_ref_idx[0] = (int)br_read_ue(&br) + 1;
+            s.num_ref_idx[0] = read_ue(&br) + 1;
             if (s.type == 0)
-                s.num_ref_idx[1] = (int)br_read_ue(&br) + 1;
+                s.num_ref_idx[1] = read_ue(&br) + 1;
         }
         if (s.type != 0)
             s.num_ref_idx[1] = 0;
@@ -719,13 +797,13 @@ int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
                 s.collocated_from_l0 = br_read1(&br) != 0;
             if ((s.collocated_from_l0 && s.num_ref_idx[0] > 1)
                 || (!s.collocated_from_l0 && s.num_ref_idx[1] > 1))
-                s.collocated_ref_idx = (int)br_read_ue(&br);
+                s.collocated_ref_idx = read_ue(&br);
         }
         if ((pps->weighted_pred && s.type == 1)
             || (pps->weighted_bipred && s.type == 0))
             read_weights(&br, &s, sps->chroma_format_idc != 0);
 
-        s.five_minus_max_num_merge_cand = (int)br_read_ue(&br);
+        s.five_minus_max_num_merge_cand = read_ue(&br);
         if (s.five_minus_max_num_merge_cand > 4) return PS_NONSENSE;
     }
 
@@ -755,9 +833,9 @@ int hevc_ps_read_slice(hevc_slice_t *out, const uint8_t *rbsp, size_t n,
 
 tail:
     if (pps->tiles_enabled || pps->entropy_coding_sync_enabled) {
-        s.num_entry_point_offsets = (int)br_read_ue(&br);
+        s.num_entry_point_offsets = read_ue(&br);
         if (s.num_entry_point_offsets > 0) {
-            const int len = (int)br_read_ue(&br) + 1;
+            const int len = read_ue(&br) + 1;
             if (len > 32) return PS_NONSENSE;
             if (s.num_entry_point_offsets > 600) return PS_UNSUPPORTED;
             uint32_t sum = 0;
@@ -769,7 +847,7 @@ tail:
     }
 
     if (pps->slice_segment_header_extension_present) {
-        const int len = (int)br_read_ue(&br);
+        const int len = read_ue(&br);
         br_skip(&br, len * 8);
     }
 

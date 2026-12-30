@@ -161,14 +161,16 @@ static int open_picture(hevcd_t *d, const hevc_sps_t *sps, int poc)
 
     if (g->n_planes != (size_t)w * h * bytes) {
         free_img(g);
-        g->plane[0] = malloc((size_t)w * h * bytes);
-        g->plane[1] = malloc((size_t)(w / 2) * (h / 2) * bytes);
-        g->plane[2] = malloc((size_t)(w / 2) * (h / 2) * bytes);
+        /* ⚠️ Cleared: what no slice covers is shown as it is, and it would
+         * be whatever this memory held for the application before. */
+        g->plane[0] = calloc((size_t)w * h, bytes);
+        g->plane[1] = calloc((size_t)(w / 2) * (h / 2), bytes);
+        g->plane[2] = calloc((size_t)(w / 2) * (h / 2), bytes);
         g->n_planes = (size_t)w * h * bytes;
     }
     if (g->n_mvf != n_mvf) {
         free(g->mvf);
-        g->mvf = malloc(n_mvf * sizeof *g->mvf);
+        g->mvf = calloc(n_mvf, sizeof *g->mvf);
         g->n_mvf = n_mvf;
     }
     if (!g->plane[0] || !g->plane[1] || !g->plane[2] || !g->mvf) return -1;
@@ -198,6 +200,7 @@ static int open_picture(hevcd_t *d, const hevc_sps_t *sps, int poc)
     g->stride[0] = w;
     g->stride[1] = g->stride[2] = w / 2;
     g->poc = poc;
+    g->log2_ctb = sps->log2_ctb;
     g->is_valid = true;
     g->progress = d->progress;
     atomic_store_explicit(&g->rows_ready, 0, memory_order_relaxed);
@@ -217,11 +220,13 @@ static int open_picture(hevcd_t *d, const hevc_sps_t *sps, int poc)
  * repeating its order count: motion compensation would then wait for rows
  * that only this very thread can finish, and the application hangs for good.
  * Or a picture of another size, left over from before the sequence changed:
- * its planes and its motion field would be read past their end. */
+ * its planes and its motion field would be read past their end. Or of the same
+ * size in blocks of another one: rows, slices and motion are found by block. */
 static bool usable_ref(const hevcd_img_t *cur, const hevcd_img_t *g)
 {
     return g && g != cur && g->n_planes == cur->n_planes
-        && g->stride[0] == cur->stride[0] && g->n_mvf == cur->n_mvf;
+        && g->stride[0] == cur->stride[0] && g->n_mvf == cur->n_mvf
+        && g->log2_ctb == cur->log2_ctb;
 }
 
 static const hevcd_img_t *first_usable(const hevcd_img_t *cur,
@@ -927,6 +932,7 @@ int hevc_decoder_begin_frame(hevc_decoder_t *h, int k, const hevc_sps_t *sps,
     /* A picture its caller never ended, because its slices were refused:
      * ended now, or the pictures that refer to it wait for ever. */
     if (f->is_open) hevc_decoder_end_frame(h, k);
+    if (!hevc_ps_usable(sps, pps)) return -1;
     f->sps = *sps;
     f->pps = *pps;
 
@@ -961,7 +967,7 @@ int hevc_decoder_begin_frame(hevc_decoder_t *h, int k, const hevc_sps_t *sps,
         pthread_mutex_lock(&h->dpb);
         f->d.current->is_valid = false;
         pthread_mutex_unlock(&h->dpb);
-        hevcd_rows_ready(f->d.current, f->sps.ctb_height);
+        hevcd_rows_ready(f->d.current, HEVCD_ALL_ROWS);
         return -1;
     }
     f->is_open = true;
@@ -980,6 +986,10 @@ int hevc_decoder_frame_slice(hevc_decoder_t *h, int k, const hevc_slice_t *sl,
     if (k < 0 || k >= HEVC_DECODER_FRAMES) return 5;
     hevc_frame_t *f = &h->f[k];
     if (!f->is_open || !f->d.current) return 5;
+    if (sl->num_entry_point_offsets < 0
+        || sl->num_entry_point_offsets > (int)(sizeof sl->entry_point
+                                               / sizeof sl->entry_point[0]))
+        return 5;
 
     if (sl->dependent_slice_segment && f->d.slice_now >= 0) {
         /* ⚠️ Everything except the few fields a dependent segment really
@@ -1002,6 +1012,7 @@ int hevc_decoder_frame_slice(hevc_decoder_t *h, int k, const hevc_slice_t *sl,
         f->last_one.data_bit_offset = off;
         f->last_one.nal_type = nal;
     } else {
+        if (!hevc_slice_usable(sl, &f->pps)) return 5;
         f->last_one = *sl;
     }
     /* ⚠️ The picture order count comes from the picture, not from the
@@ -1056,7 +1067,7 @@ void hevc_decoder_end_frame(hevc_decoder_t *h, int k)
     /* ⚠️ Every row final now, whatever happened on the way - a picture
      * that failed half way is still a picture someone may be waiting to
      * read, and a wait that is never answered is a hang. */
-    hevcd_rows_ready(f->d.current, f->sps.ctb_height);
+    hevcd_rows_ready(f->d.current, HEVCD_ALL_ROWS);
     f->is_open = false;
 }
 

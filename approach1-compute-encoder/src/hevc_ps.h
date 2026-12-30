@@ -233,6 +233,11 @@ typedef struct {
 /* Table 7-6, for a caller that is handed the lists some other way. */
 void hevc_scaling_defaults(hevc_scaling_t *s);
 
+/* Are the numbers within the limits the decoder is built for? True for
+ * everything the standard allows and this decoder supports. */
+bool hevc_ps_usable(const hevc_sps_t *sps, const hevc_pps_t *pps);
+bool hevc_slice_usable(const hevc_slice_t *sl, const hevc_pps_t *pps);
+
 /* Returns 0, or a negative code naming what was refused. */
 int hevc_ps_read_sps(hevc_sps_t *out, const uint8_t *rbsp, size_t n);
 int hevc_ps_read_pps(hevc_pps_t *out, const uint8_t *rbsp, size_t n);

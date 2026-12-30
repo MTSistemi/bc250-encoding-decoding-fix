@@ -1036,6 +1036,11 @@ static void read_quadtree(hevcd_t *d, int x0, int y0, int log2_size, int depth)
     const hevc_sps_t *sps = d->sps;
     const int side = 1 << log2_size;
 
+    /* ⚠️ PCM samples that did not fit in the slice, a block ago. The bin that
+     * announced them closed the arithmetic decoder: read on, and it answers
+     * with numbers larger than the bits asked for. */
+    if (d->slice_end) return;
+
     bool split;
     if (x0 + side <= sps->width && y0 + side <= sps->height
         && log2_size > sps->log2_min_cb) {

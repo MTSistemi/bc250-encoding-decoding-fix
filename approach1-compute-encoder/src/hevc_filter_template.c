@@ -538,7 +538,7 @@ static void FUNC(sao_block)(hevcd_t *d, int c, int rx, int ry,
             for (int y = y0; y < y1; y++) {
                 pixel *p = plane + (size_t)y * stride;
                 for (int x = x0; x < x1; x++)
-                    p[x] = (pixel)FUNC(clip_pixel)(p[x] + band[p[x] >> (bd - 5)]);
+                    p[x] = (pixel)FUNC(clip_pixel)(p[x] + band[(p[x] >> (bd - 5)) & 31]);
             }
             return;
         }

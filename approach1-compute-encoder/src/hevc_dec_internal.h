@@ -85,6 +85,7 @@ typedef struct {
     uint8_t *plane[3];
     int stride[3];
     size_t n_planes;
+    int log2_ctb;                   /* the block size it was decoded with */
     int poc;
     bool is_valid;
     hevcd_mvf_t *mvf;
@@ -356,6 +357,9 @@ void hevcd_filter_stage(hevcd_t *d, int stage, int ry);
  * returns it, or NULL if threads cannot be had - callers then do the work
  * on the threads of old. */
 hevcd_pool_t *hevcd_pool_for(hevcd_t *d);
+
+/* Nothing more is coming, whoever is waiting and for whatever row. */
+#define HEVCD_ALL_ROWS 0x7fffffff
 
 /* A picture's final rows, announced and waited for. rows_ready only grows;
  * hevcd_await_rows() returns once at least `rows` rows are final. Both

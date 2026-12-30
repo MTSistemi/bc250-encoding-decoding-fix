@@ -47,7 +47,7 @@ FLOOR_UP=60
 psnr_of() {
     ffmpeg -v info -s "$3" -pix_fmt "$1" -i "$T/ours.yuv" \
            -s "$3" -pix_fmt "$1" -i "$T/ref.yuv" \
-           -lavfi psnr -f null - 2>&1 | grep -o 'average:[0-9.]*' \
+           -lavfi psnr -f null - 2>&1 | grep -oE 'average:(inf|[0-9.]+)' \
            | head -1 | cut -d: -f2
 }
 

@@ -8,31 +8,53 @@
 # anybody may have written: it must refuse them, never read or write outside
 # its own memory and never wait for a picture that will not come.
 #
-# Needs clang with its runtime libraries (libclang-rt-*-dev) and an ffmpeg with
-# libx264 and libx265 for the streams to start from. What was found stays in
-# DIR/found-264 and DIR/found-265: run the program on one of those files to see
-# where. A file called timeout- on a machine busy with something else is usually
-# just that.
+# Four programs share the time:
+#   264, 265    a whole stream, through the parsers of the test harness
+#   va          the structures of VA-API, which reach the decoders without
+#               passing through a parser of ours
+#   va-memory   the same, looking for memory that is read before it is written
+#
+# Needs clang with its runtime libraries (libclang-rt-*-dev), the headers of
+# libva, and an ffmpeg with libx264 and libx265 for the streams to start from.
+# What was found stays in DIR/found-*: run DIR/fuzz-* on one of those files to
+# see where. A file called timeout- on a machine busy with something else is
+# usually just that.
+#
+# ⚠️ Not with -fork, which would be the easy way to use every processor: with
+# clang 23 it goes down by itself after a minute or so, and it takes the rest of
+# the run with it without a word.
 set -eu
 SECONDS_EACH="${1:-300}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 D="$ROOT/approach1-compute-encoder"
 W="${2:-/tmp/bc250-fuzz}"
-mkdir -p "$W"/{seed-264,seed-265,corpus-264,corpus-265,found-264,found-265}
+mkdir -p "$W"/{seed-264,seed-265,seed-va} "$W"/{corpus,found}-{264,265,va,va-memory}
 
 FLAGS="-O1 -g -std=gnu11 -w -fno-omit-frame-pointer -I$D/src -I$D/include -I$D/tools
-       -fsanitize=address,undefined,fuzzer
-       -fno-sanitize=shift,alignment,signed-integer-overflow"
+       $(pkg-config --cflags libva libdrm) -fno-sanitize=shift,alignment,signed-integer-overflow"
+
+CHECKS=-fsanitize=address,undefined,fuzzer
 
 build() {    # which, harness, script that knows the list of sources
     sed 's/^int main(int argc/int harness_main(int argc/' "$D/tools/$2.c" > "$W/$2.c"
     local sources
     sources=$(grep -o '\$D/src/[a-z0-9_]*\.c' "$ROOT/tools/$3" | sed "s#^\$D#$D#")
     # shellcheck disable=SC2086
-    clang $FLAGS "$W/$2.c" $sources "$D/tools/fuzz_decoder.c" -o "$W/fuzz-$1" -pthread -lm
+    clang $FLAGS $CHECKS "$W/$2.c" $sources "$D/tools/fuzz_decoder.c" -o "$W/fuzz-$1" -pthread -lm
 }
 build 264 h264dec build_h264dec.sh
 build 265 hevcps build_hevcps.sh
+
+build_va() { # which, checks
+    local sources
+    sources=$(grep -ho '\$D/src/[a-z0-9_]*\.c' "$ROOT/tools/build_h264dec.sh" \
+                   "$ROOT/tools/build_hevcps.sh" | sort -u | sed "s#^\$D#$D#")
+    # shellcheck disable=SC2086
+    clang $FLAGS $2 "$D/tools/fuzz_va.c" "$D/src/va_decode.c" \
+          "$D/src/va_decode_hevc.c" $sources -o "$W/fuzz-$1" -pthread -lm
+}
+build_va va "$CHECKS"
+build_va va-memory "-fsanitize=memory,fuzzer -fsanitize-memory-track-origins"
 
 seed() {     # file, size, options of the encoder
     local file="$1" size="$2"; shift 2
@@ -49,20 +71,29 @@ seed "$s/wpp.265" 128x64 -pix_fmt yuv420p -c:v libx265 -crf 34 -x265-params log-
 seed "$s/ten.265" 64x64 -pix_fmt yuv420p10le -c:v libx265 -crf 30 -x265-params log-level=0:ctu=64:tskip=1:scaling-list=default
 seed "$s/slices.265" 128x128 -pix_fmt yuv420p -c:v libx265 -crf 34 -x265-params log-level=0:slices=2:ctu=16:min-cu-size=8:cu-lossless=1
 
-# The harness itself does not give everything back when it stops half way.
-export ASAN_OPTIONS=detect_leaks=0
-jobs=$(( $(nproc) * 5 / 12 )); [ "$jobs" -ge 1 ] || jobs=1
-for k in 264 265; do
-    "$W/fuzz-$k" -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
-        -max_len=12000 -timeout=20 -rss_limit_mb=3000 -max_total_time="$SECONDS_EACH" \
-        -artifact_prefix="$W/found-$k/" "$W/corpus-$k" "$W/seed-$k" > "$W/log-$k" 2>&1 &
+end=$(( $(date +%s) + SECONDS_EACH ))
+work() {     # which: again and again until the time is over
+    local k="$1" left leaks=1 log="$W/log-$1.$2"
+    : > "$log"
+    # The harness itself does not give everything back when it stops half way.
+    case "$k" in 264|265) leaks=0;; esac
+    while left=$(( end - $(date +%s) )); [ "$left" -gt 1 ]; do
+        ASAN_OPTIONS=detect_leaks=$leaks "$W/fuzz-$k" -max_total_time="$left" \
+            -reload=1 -max_len=12000 -timeout=20 -rss_limit_mb=3000 \
+            -artifact_prefix="$W/found-$k/" "$W/corpus-$k" "$W/seed-${k%-memory}" \
+            >> "$log" 2>&1 || true
+    done
+}
+each=$(( $(nproc) / 4 )); [ "$each" -ge 1 ] || each=1
+for k in 264 265 va va-memory; do
+    for i in $(seq "$each"); do work "$k" "$i" & done
 done
-wait || true
+wait
 
 found=0
-for k in 264 265; do
-    grep '^#' "$W/log-$k" | tail -1 | sed "s/^/H.$k: /"
+for k in 264 265 va va-memory; do
+    { grep -ah '^#.*cov:' "$W/log-$k".* || true; } | tail -1 | sed "s/^/$k: /"
     n=$(find "$W/found-$k" -name 'crash-*' | wc -l)
-    [ "$n" -eq 0 ] || { echo "H.$k: $n inputs with an error, in $W/found-$k"; found=1; }
+    [ "$n" -eq 0 ] || { echo "$k: $n inputs with an error, in $W/found-$k"; found=1; }
 done
 exit "$found"
