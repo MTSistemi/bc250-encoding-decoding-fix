@@ -16,7 +16,9 @@
 #include "h264_recon.h"
 #include "bitreader.h"
 
-#define H264D_MAX_SLICES 256
+/* 0xff in slice_of_mb says that a macroblock is not decoded yet, so that number
+ * cannot be a slice. */
+#define H264D_MAX_SLICES 255
 
 /* Context index bases, Rec. ITU-T H.264 Table 9-11 and Tables 9-34 to 9-40.
  * The per-block-category bases for the residual live in the generated
@@ -130,6 +132,20 @@ struct h264_decoder {
 
 /* ---- neighbours ------------------------------------------------------- */
 
+/* Which slice a macroblock belongs to, 0xff until it is decoded.
+ *
+ * ⚠️ Slices are decoded side by side, and the row above may belong to one
+ * that is being written now. Either answer is right - not decoded yet, or
+ * another slice - and saying so costs nothing: it is the same instruction. */
+static inline uint8_t h264d_slice_at(const h264_decoder_t *d, int mb)
+{
+    return __atomic_load_n(&d->slice_of_mb[mb], __ATOMIC_RELAXED);
+}
+static inline void h264d_set_slice(h264_decoder_t *d, int mb, int number)
+{
+    __atomic_store_n(&d->slice_of_mb[mb], (uint8_t)number, __ATOMIC_RELAXED);
+}
+
 /* Whether the macroblock to the left and above exist AND belong to the same
  * slice. A macroblock in another slice is not available for prediction: a
  * slice has to be decodable on its own, which is the whole reason slices
@@ -138,28 +154,28 @@ struct h264_decoder {
 static inline const h264d_mb_t *h264d_mb_left(const h264_decoder_t *d)
 {
     if (d->mb_x == 0) return NULL;
-    if (d->slice_of_mb[d->mb_idx - 1] != d->slice_of_mb[d->mb_idx]) return NULL;
+    if (h264d_slice_at(d, d->mb_idx - 1) != h264d_slice_at(d, d->mb_idx)) return NULL;
     return &d->mbs[d->mb_idx - 1];
 }
 
 static inline const h264d_mb_t *h264d_mb_top(const h264_decoder_t *d)
 {
     if (d->mb_y == 0) return NULL;
-    if (d->slice_of_mb[d->mb_idx - d->mb_w] != d->slice_of_mb[d->mb_idx]) return NULL;
+    if (h264d_slice_at(d, d->mb_idx - d->mb_w) != h264d_slice_at(d, d->mb_idx)) return NULL;
     return &d->mbs[d->mb_idx - d->mb_w];
 }
 
 static inline const h264d_mb_t *h264d_mb_top_left(const h264_decoder_t *d)
 {
     if (d->mb_x == 0 || d->mb_y == 0) return NULL;
-    if (d->slice_of_mb[d->mb_idx - d->mb_w - 1] != d->slice_of_mb[d->mb_idx]) return NULL;
+    if (h264d_slice_at(d, d->mb_idx - d->mb_w - 1) != h264d_slice_at(d, d->mb_idx)) return NULL;
     return &d->mbs[d->mb_idx - d->mb_w - 1];
 }
 
 static inline const h264d_mb_t *h264d_mb_top_right(const h264_decoder_t *d)
 {
     if (d->mb_x + 1 >= d->mb_w || d->mb_y == 0) return NULL;
-    if (d->slice_of_mb[d->mb_idx - d->mb_w + 1] != d->slice_of_mb[d->mb_idx]) return NULL;
+    if (h264d_slice_at(d, d->mb_idx - d->mb_w + 1) != h264d_slice_at(d, d->mb_idx)) return NULL;
     return &d->mbs[d->mb_idx - d->mb_w + 1];
 }
 

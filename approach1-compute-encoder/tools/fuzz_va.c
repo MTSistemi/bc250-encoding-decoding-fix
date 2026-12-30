@@ -12,6 +12,9 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Three processors, as in fuzz_decoder.c. ⚠️ The thread sanitizer asks before it
+ * is ready to look at anything itself. */
+__attribute__((disable_sanitizer_instrumentation))
 long sysconf(int name)
 {
     if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) return 3;
@@ -22,7 +25,8 @@ long sysconf(int name)
 /* What the decoders ask of the graphics card: a surface to write into. It is
  * exactly as big as the picture, so that one row too many is seen. */
 static int surface_width, surface_height;
-static uint8_t *surface;
+/* One for each picture being copied: two can be at the same time. */
+static _Thread_local uint8_t *surface;
 
 int gpu_compute_upload_nv12(gpu_context_t *ctx, gpu_image_t *image,
                             gpu_memory_t memory, const uint8_t *y, int y_pitch,
@@ -48,12 +52,15 @@ uint8_t *gpu_compute_map_surface(gpu_context_t *ctx, gpu_image_t *image,
     layout->y_offset = 0;
     layout->uv_offset = (uint64_t)pitch * (uint32_t)surface_height;
     layout->total_size = layout->uv_offset * 3 / 2;
+    surface = malloc(layout->total_size);
     return surface;
 }
 
 void gpu_compute_unmap_surface(gpu_context_t *ctx, gpu_memory_t memory, bool unmap)
 {
     (void)ctx; (void)memory; (void)unmap;
+    free(surface);
+    surface = NULL;
 }
 
 void bc250_decode_finished(bc250_driver_data *data, VASurfaceID id, VAStatus st)
@@ -256,12 +263,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     surface_width = c->width;
     surface_height = c->height;
     static gpu_context_t gpu;               /* only its address is used */
-    surface = malloc((size_t)c->width * c->height * 3);
     const bool h265 = first & 1;
     if (h265) c->h265_dec = hevc_decoder_create(&gpu, c->width, c->height);
     else c->h264_dec = h264_decoder_create(&gpu, (uint32_t)c->width,
                                            (uint32_t)c->height);
-    if (surface && (c->h265_dec || c->h264_dec))
+    if (c->h265_dec || c->h264_dec)
         for (int k = 0; k < 6 && in.n; k++) {
             if (h265) one_h265(c, &in, shape, k);
             else one_h264(c, &in, shape, k);
@@ -273,6 +279,5 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     bc250_dec_free(c);
     bc250_hevc_dec_free(c);
     free(c);
-    free(surface);
     return 0;
 }

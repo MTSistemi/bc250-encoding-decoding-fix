@@ -346,7 +346,7 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
 
     if (d->cabac_mode) {
         for (;;) {
-            d->slice_of_mb[d->mb_idx] = (uint8_t)number;
+            h264d_set_slice(d, d->mb_idx, number);
             const int r = h264d_decode_mb_cabac(d);
             if (r) return r;
             count++;
@@ -378,7 +378,7 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
                 const int n_skips = skips;
                 while (skips-- > 0) {
                     if (d->mb_idx >= end_mb) return -1;
-                    d->slice_of_mb[d->mb_idx] = (uint8_t)number;
+                    h264d_set_slice(d, d->mb_idx, number);
                     if (h264d_cavlc_skip(d)) return -5;
                     count++;
                     if (trace) trace_mb(d);
@@ -390,7 +390,7 @@ int h264d_decode_slice(h264_decoder_t *d, const h264d_slice_input_t *in,
             if (d->mb_idx >= end_mb) break;
             if (br_overrun(&d->br)) return -4;
 
-            d->slice_of_mb[d->mb_idx] = (uint8_t)number;
+            h264d_set_slice(d, d->mb_idx, number);
             const int r = h264d_decode_mb_cavlc(d);
             if (r) return r;
             count++;

@@ -8,11 +8,12 @@
 # anybody may have written: it must refuse them, never read or write outside
 # its own memory and never wait for a picture that will not come.
 #
-# Four programs share the time:
+# Five programs share the time:
 #   264, 265    a whole stream, through the parsers of the test harness
 #   va          the structures of VA-API, which reach the decoders without
 #               passing through a parser of ours
 #   va-memory   the same, looking for memory that is read before it is written
+#   va-threads  the same, looking for two threads on the same data
 #
 # Needs clang with its runtime libraries (libclang-rt-*-dev), the headers of
 # libva, and an ffmpeg with libx264 and libx265 for the streams to start from.
@@ -28,7 +29,7 @@ SECONDS_EACH="${1:-300}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 D="$ROOT/approach1-compute-encoder"
 W="${2:-/tmp/bc250-fuzz}"
-mkdir -p "$W"/{seed-264,seed-265,seed-va} "$W"/{corpus,found}-{264,265,va,va-memory}
+mkdir -p "$W"/{seed-264,seed-265,seed-va} "$W"/{corpus,found}-{264,265,va,va-memory,va-threads}
 
 FLAGS="-O1 -g -std=gnu11 -w -fno-omit-frame-pointer -I$D/src -I$D/include -I$D/tools
        $(pkg-config --cflags libva libdrm) -fno-sanitize=shift,alignment,signed-integer-overflow"
@@ -55,6 +56,7 @@ build_va() { # which, checks
 }
 build_va va "$CHECKS"
 build_va va-memory "-fsanitize=memory,fuzzer -fsanitize-memory-track-origins"
+build_va va-threads "-fsanitize=thread,fuzzer"
 
 seed() {     # file, size, options of the encoder
     local file="$1" size="$2"; shift 2
@@ -80,18 +82,18 @@ work() {     # which: again and again until the time is over
     while left=$(( end - $(date +%s) )); [ "$left" -gt 1 ]; do
         ASAN_OPTIONS=detect_leaks=$leaks "$W/fuzz-$k" -max_total_time="$left" \
             -reload=1 -max_len=12000 -timeout=20 -rss_limit_mb=3000 \
-            -artifact_prefix="$W/found-$k/" "$W/corpus-$k" "$W/seed-${k%-memory}" \
+            -artifact_prefix="$W/found-$k/" "$W/corpus-$k" "$W/seed-${k%-*}" \
             >> "$log" 2>&1 || true
     done
 }
-each=$(( $(nproc) / 4 )); [ "$each" -ge 1 ] || each=1
-for k in 264 265 va va-memory; do
+each=$(( $(nproc) / 5 )); [ "$each" -ge 1 ] || each=1
+for k in 264 265 va va-memory va-threads; do
     for i in $(seq "$each"); do work "$k" "$i" & done
 done
 wait
 
 found=0
-for k in 264 265 va va-memory; do
+for k in 264 265 va va-memory va-threads; do
     { grep -ah '^#.*cov:' "$W/log-$k".* || true; } | tail -1 | sed "s/^/$k: /"
     n=$(find "$W/found-$k" -name 'crash-*' | wc -l)
     [ "$n" -eq 0 ] || { echo "$k: $n inputs with an error, in $W/found-$k"; found=1; }

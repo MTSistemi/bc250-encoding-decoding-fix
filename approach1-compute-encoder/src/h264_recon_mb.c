@@ -190,11 +190,12 @@ static const char *env_of(const char *nome, int which)
 {
     static const char *value[3];
     static bool read_ok[3];
-    if (!read_ok[which]) {
-        value[which] = getenv(nome);
-        read_ok[which] = true;
+    /* Every thread that gets here first writes the same thing. */
+    if (!__atomic_load_n(&read_ok[which], __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&value[which], getenv(nome), __ATOMIC_RELAXED);
+        __atomic_store_n(&read_ok[which], true, __ATOMIC_RELEASE);
     }
-    return value[which];
+    return __atomic_load_n(&value[which], __ATOMIC_RELAXED);
 }
 
 /* ------------------------------------------------------ inter */
